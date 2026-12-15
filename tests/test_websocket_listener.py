@@ -9,6 +9,7 @@ from layer_values_monitor.monitor import (
     WS_PING_INTERVAL_SECONDS,
     WS_PING_TIMEOUT_SECONDS,
     WebSocketSubscriptionError,
+    _replay_missed_blocks,
     _subscribe_to_queries,
     listen_to_websocket_events,
 )
@@ -486,3 +487,247 @@ async def test_malformed_heartbeat_is_ignored_without_dropping_connection(
         await listener_task
     except asyncio.CancelledError:
         pass
+
+
+class _Connection:
+    """Async context manager standing in for websockets.connect(...)."""
+
+    def __init__(self, ws):
+        self.ws = ws
+
+    async def __aenter__(self):
+        return self.ws
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _ack() -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+
+
+def _make_ws(messages: list, events: list | None = None):
+    """Mock socket: replays messages, then hangs; records subscribe sends in `events`."""
+    ws = AsyncMock()
+    ws.recv.side_effect = _drain_then_hang(messages)
+
+    async def send(_msg):
+        if events is not None:
+            events.append("subscribe")
+
+    ws.send.side_effect = send
+    return ws
+
+
+_REAL_SLEEP = asyncio.sleep
+
+
+async def _fast_sleep(delay):
+    """Skip backoff delays but keep the 'hang forever' sleeps real."""
+    await _REAL_SLEEP(delay if delay >= 3600 else 0)
+
+
+async def _stop(task):
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def _live_frame(height: int) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"events": {"tx.height": [str(height)]}}})
+
+
+@pytest.mark.asyncio
+async def test_catchup_runs_after_subscribe_even_when_node_was_down_for_several_attempts(event_queue):
+    """Reconnect attempts fail (node down); once up, the gap is replayed from the cursor, including it."""
+    order: list = []
+    attempts = {"n": 0}
+
+    def connect(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] <= 4:
+            raise ConnectionRefusedError("node down")
+        return _Connection(_make_ws([_ack(), _live_frame(106)], order))
+
+    async def fake_replay(uri, start, end, q, logger):
+        order.append(("replay", start, end))
+        await q.put({"replayed": (start, end)})
+
+    tracker = HeightTracker()
+    tracker.update(100)
+    real_sleep = _REAL_SLEEP
+    with (
+        patch("websockets.connect", connect),
+        patch("asyncio.sleep", _fast_sleep),
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=105)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", fake_replay),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, mock_logger, tracker))
+        for _ in range(100):
+            await real_sleep(0.01)
+            if event_queue.qsize() >= 2:
+                break
+        await _stop(task)
+
+    assert attempts["n"] == 5
+    assert order == ["subscribe", ("replay", 100, 105)], "Replay includes the cursor and tip, after subscribing"
+    first, second = event_queue.get_nowait(), event_queue.get_nowait()
+    assert first == {"replayed": (100, 105)}, "Replayed frames must precede live frames"
+    assert second["result"]["events"]["tx.height"] == ["106"]
+
+
+@pytest.mark.asyncio
+async def test_block_produced_between_disconnect_and_resubscription_is_replayed(event_queue):
+    """Each connection replays up to the tip seen after ITS subscription, so the in-between block is covered."""
+    order: list = []
+    sockets = [
+        _make_ws([_ack(), websockets.ConnectionClosed(None, None)], order),
+        _make_ws([_ack()], order),
+    ]
+
+    async def fake_replay(uri, start, end, q, logger):
+        order.append(("replay", start, end))
+
+    tracker = HeightTracker()
+    tracker.update(100)
+    real_sleep = _REAL_SLEEP
+    with (
+        patch("websockets.connect", MagicMock(side_effect=[_Connection(ws) for ws in sockets])),
+        patch("asyncio.sleep", _fast_sleep),
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(side_effect=[100, 103])),
+        patch("layer_values_monitor.monitor.process_missed_blocks", fake_replay),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, mock_logger, tracker))
+        for _ in range(100):
+            await real_sleep(0.01)
+            if len(order) >= 4:
+                break
+        await _stop(task)
+
+    assert order == ["subscribe", ("replay", 100, 100), "subscribe", ("replay", 100, 103)]
+
+
+@pytest.mark.asyncio
+async def test_first_ever_connection_replays_nothing(event_queue):
+    replay = AsyncMock()
+    probe = AsyncMock(return_value=500)
+    with (
+        patch("websockets.connect", MagicMock(return_value=_Connection(_make_ws([_ack()])))),
+        patch("layer_values_monitor.monitor.get_current_height", probe),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replay),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, mock_logger, HeightTracker()))
+        await asyncio.sleep(0.1)
+        await _stop(task)
+    replay.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_catchup_failure_keeps_connection_and_live_frames(event_queue):
+    logger = MagicMock(spec=logging.Logger)
+    tracker = HeightTracker()
+    tracker.update(100)
+    connect = MagicMock(return_value=_Connection(_make_ws([_ack(), _live_frame(106)])))
+    with (
+        patch("websockets.connect", connect),
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=105)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", AsyncMock(side_effect=RuntimeError("boom"))),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, logger, tracker))
+        await asyncio.sleep(0.1)
+        await _stop(task)
+    assert connect.call_count == 1
+    assert event_queue.qsize() == 1
+    assert any("cursor 100" in str(c) for c in logger.error.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_height_probe_is_retried_then_logged_with_cursor(event_queue):
+    logger = MagicMock(spec=logging.Logger)
+    tracker = HeightTracker()
+    tracker.update(100)
+    probe = AsyncMock(return_value=None)
+    replay = AsyncMock()
+    with (
+        patch("websockets.connect", MagicMock(return_value=_Connection(_make_ws([_ack()])))),
+        patch("layer_values_monitor.monitor.CATCHUP_HEIGHT_PROBE_DELAY_SECONDS", 0),
+        patch("layer_values_monitor.monitor.get_current_height", probe),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replay),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, logger, tracker))
+        await asyncio.sleep(0.1)
+        await _stop(task)
+    assert probe.await_count == 3
+    replay.assert_not_awaited()
+    assert any("100" in str(c) for c in logger.error.call_args_list)
+
+    # A probe that succeeds on a later try still replays
+    probe2 = AsyncMock(side_effect=[None, 104])
+    replay2 = AsyncMock()
+    with (
+        patch("websockets.connect", MagicMock(return_value=_Connection(_make_ws([_ack()])))),
+        patch("layer_values_monitor.monitor.CATCHUP_HEIGHT_PROBE_DELAY_SECONDS", 0),
+        patch("layer_values_monitor.monitor.get_current_height", probe2),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replay2),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, logger, tracker))
+        await asyncio.sleep(0.1)
+        await _stop(task)
+    replay2.assert_awaited_once()
+    assert replay2.await_args.args[1:3] == (100, 104)
+
+
+@pytest.mark.asyncio
+async def test_catchup_limit_sends_one_alert_with_skipped_range(event_queue):
+    tracker = HeightTracker(max_catchup_blocks=15)
+    tracker.update(100)
+    alert = AsyncMock()
+    replay = AsyncMock()
+    with (
+        patch("websockets.connect", MagicMock(return_value=_Connection(_make_ws([_ack()])))),
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=200)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replay),
+        patch("layer_values_monitor.monitor.send_catchup_alert", alert),
+    ):
+        task = asyncio.create_task(listen_to_websocket_events("h", ["q"], event_queue, mock_logger, tracker))
+        await asyncio.sleep(0.1)
+        await _stop(task)
+    assert replay.await_args.args[1:3] == (186, 200)
+    alert.assert_awaited_once()
+    assert "100-185" in alert.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no height", "replay raises"])
+async def test_unrecovered_gap_is_alerted(event_queue, failure):
+    """Live frames move the cursor past the gap, so a failed catch-up must reach the operator."""
+    tracker = HeightTracker()
+    tracker.update(100)
+    alert = MagicMock()
+    with (
+        patch("layer_values_monitor.catchup.generic_alert", alert),
+        patch("layer_values_monitor.monitor.CATCHUP_HEIGHT_PROBE_DELAY_SECONDS", 0),
+        patch(
+            "layer_values_monitor.monitor.get_current_height",
+            AsyncMock(return_value=None if failure == "no height" else 105),
+        ),
+        patch("layer_values_monitor.monitor.process_missed_blocks", AsyncMock(side_effect=RuntimeError("boom"))),
+    ):
+        await _replay_missed_blocks("h", event_queue, mock_logger, tracker)
+    alert.assert_called_once()
+    assert "100" in alert.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_outage_before_the_first_report_is_replayed_from_the_last_heartbeat(event_queue):
+    tracker = HeightTracker()
+    tracker.observe(100)
+    replay = AsyncMock()
+    with (
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=104)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replay),
+    ):
+        await _replay_missed_blocks("h", event_queue, mock_logger, tracker)
+    assert replay.await_args.args[1:3] == (100, 104)

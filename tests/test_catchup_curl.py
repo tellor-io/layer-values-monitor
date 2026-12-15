@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -187,25 +187,31 @@ async def test_height_tracker():
     tracker.update(100)
     logger.info(f"   Processed block 100, last_height = {tracker.last_height}")
 
-    # No gap
+    # First-ever connection: nothing to replay
+    assert HeightTracker().get_missed_range(50) is None
+
+    # The cursor block is replayed too: the socket may have died partway through it
+    missed = tracker.get_missed_range(100)
+    assert missed == (100, 100), f"Expected (100, 100), got {missed}"
     missed = tracker.get_missed_range(101)
     logger.info(f"   Check block 101: missed range = {missed}")
-    assert missed is None, "Should be no gap"
+    assert missed == (100, 101), f"Expected (100, 101), got {missed}"
+    assert tracker.get_missed_range(99) is None, "Tip behind the cursor has nothing to replay"
 
     tracker.update(101)
 
     # Small gap
     missed = tracker.get_missed_range(105)
     logger.info(f"   Check block 105: missed range = {missed}")
-    assert missed == (102, 104), f"Expected (102, 104), got {missed}"
+    assert missed == (101, 105), f"Expected (101, 105), got {missed}"
 
     tracker.update(105)
 
     # Large gap (should limit to max_catchup_blocks)
     missed = tracker.get_missed_range(130)
-    logger.info(f"   Check block 130 (25 blocks missed): missed range = {missed}")
-    assert missed == (115, 129), f"Expected (115, 129), got {missed}"
-    logger.info(f"   Correctly limited to {129 - 115 + 1} blocks (max={tracker.max_catchup_blocks})")
+    logger.info(f"   Check block 130 (30 blocks missed): missed range = {missed}")
+    assert missed == (116, 130), f"Expected (116, 130), got {missed}"
+    logger.info(f"   Correctly limited to {130 - 116 + 1} blocks (max={tracker.max_catchup_blocks})")
 
     logger.info("✅ HeightTracker tests passed!")
     return True
@@ -267,3 +273,27 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_curl_fallback_kills_subprocess():
+    """Cancelling the caller (e.g. the watchdog task) must not leave curl running."""
+    proc = MagicMock()
+    proc.returncode = None
+    proc.kill = MagicMock()
+
+    class _FailingSession:
+        def post(self, *args, **kwargs):
+            raise RuntimeError("no aiohttp")
+
+    async def _hang():
+        await asyncio.sleep(3600)
+
+    proc.communicate = _hang
+    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+        task = asyncio.create_task(query_block_events("test.invalid", 5, logging.getLogger(__name__), _FailingSession()))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    proc.kill.assert_called_once()

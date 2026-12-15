@@ -19,7 +19,13 @@ from layer_values_monitor.bridge_ledger import (
     get_reconcile_interval,
 )
 from layer_values_monitor.bridge_networks import resolve_bridge_chain_id, resolve_contract_address
-from layer_values_monitor.catchup import HeightTracker, get_current_height, process_missed_blocks, query_block_events
+from layer_values_monitor.catchup import (
+    HeightTracker,
+    get_current_height,
+    process_missed_blocks,
+    query_block_events,
+    send_catchup_alert,
+)
 from layer_values_monitor.config_watcher import ConfigWatcher
 from layer_values_monitor.constants import DENOM
 from layer_values_monitor.custom_types import (
@@ -62,6 +68,9 @@ import websockets
 from web3 import Web3
 
 DEFAULT_OPERATIONAL_SUMMARY_INTERVAL_SECONDS = 300.0
+# The node may still be settling right after a subscribe; probe the tip a few times before giving up.
+CATCHUP_HEIGHT_PROBE_ATTEMPTS = 3
+CATCHUP_HEIGHT_PROBE_DELAY_SECONDS = 1.0
 SUBSCRIPTION_MAX_ATTEMPTS = 3
 # Empty ACKs return in milliseconds at any block time. 30s only matters when a
 # node confirms the subscription with the first matching event instead of an
@@ -459,6 +468,68 @@ def _block_has_new_report(block_events: dict[str, Any] | None) -> bool:
     return False
 
 
+async def _replay_missed_blocks(uri: str, q: asyncio.Queue, logger: logging.Logger, height_tracker: HeightTracker) -> None:
+    """Replay blocks from the catch-up cursor through the tip; never raises (the connection must survive).
+
+    Runs after the subscription is live and before the receive loop, so replayed frames reach the queue in
+    height order and blocks produced since the disconnect cannot fall between replay and subscription.
+    """
+    if height_tracker.last_height <= 0:
+        # No report seen yet: the last heartbeat marks how far an earlier connection got.
+        height_tracker.update(height_tracker.last_observed_height)
+    cursor = height_tracker.last_height
+    if cursor <= 0:
+        return  # first-ever connection: nothing was missed
+    try:
+        current_height = None
+        for attempt in range(1, CATCHUP_HEIGHT_PROBE_ATTEMPTS + 1):
+            current_height = await get_current_height(uri)
+            if current_height is not None:
+                break
+            if attempt < CATCHUP_HEIGHT_PROBE_ATTEMPTS:
+                await asyncio.sleep(CATCHUP_HEIGHT_PROBE_DELAY_SECONDS)
+        if current_height is None:
+            logger.error(f"Catch-up skipped: could not get the chain height; blocks from {cursor} were not replayed")
+            await send_catchup_alert(
+                f"Could not get the chain height after reconnecting: reports from height {cursor} until now were "
+                "NOT checked.",
+                "⚠️ **CATCH-UP FAILED**",
+                logger,
+            )
+            return
+
+        missed_range = height_tracker.get_missed_range(current_height)
+        if not missed_range:
+            return
+        start_height, end_height = missed_range
+        total_missed = end_height - start_height + 1
+        if start_height > cursor:
+            skipped = f"{cursor}-{start_height - 1}"
+            logger.warning(
+                f"⚠️ CATCHUP LIMITED - processing only the last {height_tracker.max_catchup_blocks} blocks "
+                f"({start_height}-{end_height}) to prevent stale price comparisons; skipping {skipped}"
+            )
+            await send_catchup_alert(
+                f"Catch-up limit of {height_tracker.max_catchup_blocks} blocks exceeded: heights {skipped} were "
+                f"NOT checked for reports (replaying {start_height}-{end_height}).",
+                "⚠️ **CATCH-UP LIMITED**",
+                logger,
+            )
+        else:
+            logger.info(f"✅ Processing {total_missed} missed blocks ({start_height}-{end_height})")
+
+        await process_missed_blocks(uri, start_height, end_height, q, logger)
+        height_tracker.update(current_height)
+        logger.info("✅ Catch-up processing completed successfully")
+    except Exception as e:
+        logger.error(f"Failed to process missed blocks (cursor {cursor}): {e}")
+        await send_catchup_alert(
+            f"Catch-up after reconnecting failed: reports from height {cursor} until now may NOT have been checked.",
+            "⚠️ **CATCH-UP FAILED**",
+            logger,
+        )
+
+
 async def listen_to_websocket_events(
     uri: str, queries: list[str], q: asyncio.Queue, logger: logging.Logger, height_tracker: HeightTracker
 ) -> None:
@@ -492,6 +563,8 @@ async def listen_to_websocket_events(
                 # Only report success after every subscription is confirmed.
                 retry_count = 0
                 console_logger.info("✅ Monitoring active")
+
+                await _replay_missed_blocks(uri, q, logger, height_tracker)
 
                 # Stall watchdog state. Any inbound message (including the
                 # per-block NewBlock heartbeat) proves the stream is alive.
@@ -598,33 +671,6 @@ async def listen_to_websocket_events(
 
         logger.info("going through the retry phase since connection was closed")
 
-        # Process missed blocks on reconnection
-        if retry_count == 0:  # Only on first reconnection attempt
-            try:
-                # Get current height from RPC
-                current_height = await get_current_height(uri)
-                if current_height:
-                    missed_range = height_tracker.get_missed_range(current_height)
-                    if missed_range:
-                        start_height, end_height = missed_range
-                        total_missed = end_height - start_height + 1
-
-                        # Log if we're limiting catch-up
-                        if total_missed > height_tracker.max_catchup_blocks:
-                            logger.warning(
-                                f"⚠️ CATCHUP LIMITED - {total_missed} blocks missed, "
-                                f"processing only last {height_tracker.max_catchup_blocks} blocks "
-                                f"({start_height}-{end_height}) to prevent stale price comparisons"
-                            )
-                        else:
-                            logger.info(f"✅ Processing {total_missed} missed blocks ({start_height}-{end_height})")
-
-                        await process_missed_blocks(uri, start_height, end_height, q, logger)
-                        height_tracker.update(current_height)
-                        logger.info("✅ Catch-up processing completed successfully")
-            except Exception as e:
-                logger.error(f"Failed to process missed blocks: {e}")
-
         # Calculate delay with exponential backoff and jitter for reconnection
         delay = min(base_delay * (2**retry_count), max_delay)
         # Add jitter to prevent thundering herd problem
@@ -710,24 +756,52 @@ async def raw_data_queue_handler(
                 # get current height from event
                 height = events["tx.height"][0]
                 height = int(height)
-                report = NewReport(
-                    query_type=events["new_report.query_type"][0],
-                    query_data=events["new_report.query_data"][0],
-                    query_id=events["new_report.query_id"][0],
-                    value=events["new_report.value"][0],
-                    aggregate_method=events["new_report.aggregate_method"][0],
-                    cyclelist=events["new_report.cyclelist"][0],
-                    power=events["new_report.reporter_power"][0],
-                    reporter=events["new_report.reporter"][0],
-                    timestamp=events["new_report.timestamp"][0],
-                    meta_id=events["new_report.meta_id"][0],
-                    tx_hash=events["tx.hash"][0],
+                tx_hash = events["tx.hash"][0]
+                # A tx can carry several reports: the new_report.* lists are parallel, one entry per report.
+                field_names = (
+                    "query_type",
+                    "query_data",
+                    "query_id",
+                    "value",
+                    "aggregate_method",
+                    "cyclelist",
+                    "reporter_power",
+                    "reporter",
+                    "timestamp",
+                    "meta_id",
                 )
+                fields = [events[f"new_report.{name}"] for name in field_names]
+                if len({len(values) for values in fields}) != 1:
+                    # Never pair a value with the wrong reporter: drop the whole frame.
+                    lengths = {name: len(values) for name, values in zip(field_names, fields, strict=True)}
+                    logger.warning(f"misaligned new_report lists at height {height}, ignoring frame: {lengths}")
+                    continue
+                frame_reports = [
+                    NewReport(
+                        query_type=values[0],
+                        query_data=values[1],
+                        query_id=values[2],
+                        value=values[3],
+                        aggregate_method=values[4],
+                        cyclelist=values[5],
+                        power=values[6],
+                        reporter=values[7],
+                        timestamp=values[8],
+                        meta_id=values[9],
+                        tx_hash=tx_hash,
+                    )
+                    for values in zip(*fields, strict=True)
+                ]
+            except (KeyError, IndexError, ValueError) as e:
+                logger.warning(f"malformed new_report returned by websocket: {e.__str__()}")
+                continue
 
+            for report in frame_reports:
                 # Process previous height's reports
                 if current_height is not None and height > current_height:
-                    # Dedup is per height: flushes within a height must not forget what was inspected.
-                    seen_new_report_events.clear()
+                    # Keep a window of recent keys: replayed heights can also arrive live, after newer ones.
+                    min_height = height - max(100, 2 * height_tracker.max_catchup_blocks)
+                    seen_new_report_events = {key for key in seen_new_report_events if key[0] >= min_height}
                     if len(reports_collections) > 0:
                         await _flush_new_report_batch(
                             reports_collections,
@@ -790,10 +864,6 @@ async def raw_data_queue_handler(
                         reason="batch threshold",
                     )
                     last_batch_time = time.time()
-
-            except (KeyError, IndexError) as e:
-                logger.warning(f"malformed new_report returned by websocket: {e.__str__()}")
-                continue
 
         elif is_agg_report and agg_reports_q is not None:
             # This ensures new reports are processed for disputes even when aggregate arrives at same height

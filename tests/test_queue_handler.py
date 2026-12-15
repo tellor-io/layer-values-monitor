@@ -746,3 +746,84 @@ async def test_same_height_duplicate_after_aggregate_flush_is_not_reinspected(mo
     await raw_data_queue_handler(raw_data_q, new_reports_q, agg_reports_q, mock_logger, HeightTracker(), max_iterations=3)
 
     assert new_reports_q.qsize() == 1
+
+
+def _multi_report_event(height: int, reporters: list[str], values: list[str], tx_hash: str = "hashM") -> dict:
+    """A live Tx frame for one tx carrying several reports: new_report.* are parallel lists."""
+    n = len(reporters)
+    return {
+        "result": {
+            "events": {
+                "tx.height": [str(height)],
+                "new_report.query_type": ["SpotPrice"] * n,
+                "new_report.query_data": ["0x..."] * n,
+                "new_report.query_id": [f"q{i}" for i in range(n)],
+                "new_report.value": values,
+                "new_report.aggregate_method": ["median"] * n,
+                "new_report.cyclelist": ["cycle1"] * n,
+                "new_report.reporter_power": ["1000"] * n,
+                "new_report.reporter": reporters,
+                "new_report.timestamp": ["1625097600000"] * n,
+                "new_report.meta_id": ["meta"] * n,
+                "tx.hash": [tx_hash],
+            }
+        }
+    }
+
+
+async def _run_handler(frames: list[dict], logger, tracker: HeightTracker | None = None) -> list:
+    raw_q: asyncio.Queue = asyncio.Queue()
+    out_q: asyncio.Queue = asyncio.Queue()
+    for frame in frames:
+        raw_q.put_nowait(frame)
+    await raw_data_queue_handler(raw_q, out_q, None, logger, tracker or HeightTracker(), max_iterations=len(frames))
+    reports = []
+    while not out_q.empty():
+        for group in out_q.get_nowait().values():
+            reports.extend(group)
+    return reports
+
+
+@pytest.mark.asyncio
+async def test_every_report_in_a_multi_report_tx_is_inspected(mock_logger):
+    reports = await _run_handler([_multi_report_event(10, ["rep_a", "rep_b"], ["0xaa", "0xbb"])], mock_logger)
+    assert {(r.reporter, r.value, r.tx_hash) for r in reports} == {("rep_a", "0xaa", "hashM"), ("rep_b", "0xbb", "hashM")}
+
+
+@pytest.mark.asyncio
+async def test_misaligned_report_lists_are_dropped_with_warning(mock_logger):
+    frame = _multi_report_event(10, ["rep_a", "rep_b"], ["0xaa", "0xbb"])
+    frame["result"]["events"]["new_report.value"] = ["0xaa"]
+    good = _report_event(11, "qg", "0xcc", "rep_c", "hashC")
+    reports = await _run_handler([frame, good], mock_logger)
+    assert [r.reporter for r in reports] == ["rep_c"], "Nothing from the misaligned frame may be paired"
+    assert any("misaligned" in str(c) for c in mock_logger.warning.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_non_numeric_height_is_malformed_and_handler_survives(mock_logger):
+    bad = _report_event(10, "q1", "0x1", "rep_a", "h1")
+    bad["result"]["events"]["tx.height"] = ["not-a-number"]
+    good = _report_event(11, "q2", "0x2", "rep_b", "h2")
+    reports = await _run_handler([bad, good], mock_logger)
+    assert [r.reporter for r in reports] == ["rep_b"]
+    assert any("malformed" in str(c) for c in mock_logger.warning.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_replay_then_live_overlap_is_inspected_once(mock_logger):
+    """Heights replayed by catch-up and then delivered live (even after newer heights) are not re-inspected."""
+    replayed = [_report_event(h, f"q{h}", "0x1", "rep", f"h{h}") for h in (10, 11, 12)]
+    live_again = [_report_event(h, f"q{h}", "0x1", "rep", f"h{h}") for h in (11, 12, 13)]
+    reports = await _run_handler([*replayed, *live_again], mock_logger)
+    assert sorted(r.tx_hash for r in reports) == ["h10", "h11", "h12", "h13"]
+
+
+@pytest.mark.asyncio
+async def test_dedup_window_drops_only_old_keys(mock_logger):
+    """Keys far behind the current height are forgotten so the set stays bounded."""
+    tracker = HeightTracker(max_catchup_blocks=15)
+    frames = [_report_event(1, "q", "0x1", "rep", "h1"), _report_event(500, "q", "0x1", "rep", "h500")]
+    frames.append(_report_event(1, "q", "0x1", "rep", "h1"))  # far outside the window: treated as new
+    reports = await _run_handler(frames, mock_logger, tracker)
+    assert [r.tx_hash for r in reports].count("h1") == 2

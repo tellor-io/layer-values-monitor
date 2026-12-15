@@ -5,9 +5,16 @@ import base64
 import hashlib
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from layer_values_monitor.discord import generic_alert
+
 import aiohttp
+
+# A block fetch can fail transiently (node busy, restarting); a skipped height is an unchecked report.
+FETCH_RETRY_ATTEMPTS = 3
+FETCH_RETRY_DELAY_SECONDS = 1.0
 
 
 class HeightTracker:
@@ -36,18 +43,26 @@ class HeightTracker:
             self.last_observed_height = height
 
     def get_missed_range(self, current_height: int) -> tuple[int, int] | None:
-        """Get the range of missed blocks, if any, limited to max_catchup_blocks."""
-        if current_height > self.last_height + 1:
-            start_height = self.last_height + 1
-            end_height = current_height - 1
+        """Get the heights to replay, limited to the newest max_catchup_blocks.
 
-            # Limit catch-up to max_catchup_blocks
-            if end_height - start_height + 1 > self.max_catchup_blocks:
-                start_height = max(start_height, current_height - self.max_catchup_blocks)
-                return (start_height, end_height)
+        The range includes the cursor height (the socket may have died partway through that block)
+        and the tip. A cursor of 0 means nothing was ever received, so there is nothing to replay.
+        """
+        if self.last_height <= 0 or current_height < self.last_height:
+            return None
+        start_height = self.last_height
+        end_height = current_height
+        if end_height - start_height + 1 > self.max_catchup_blocks:
+            start_height = end_height - self.max_catchup_blocks + 1
+        return (start_height, end_height)
 
-            return (start_height, end_height)
-        return None
+
+async def send_catchup_alert(msg: str, description: str, logger: logging.Logger) -> None:
+    """Send a Discord alert without blocking the loop; a failed alert must not break catch-up."""
+    try:
+        await asyncio.to_thread(generic_alert, msg, description=description)
+    except Exception as e:
+        logger.error(f"Failed to send catch-up alert: {e}")
 
 
 async def get_current_height(uri: str, session: aiohttp.ClientSession | None = None) -> int | None:
@@ -57,7 +72,7 @@ async def get_current_height(uri: str, session: aiohttp.ClientSession | None = N
 
     async def _query(sess: aiohttp.ClientSession) -> int | None:
         try:
-            async with sess.post(rpc_url, json=payload) as response:
+            async with sess.post(rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as response:
                 if response.status == 200:
                     data = await response.json()
                     return int(data["result"]["sync_info"]["latest_block_height"])
@@ -146,6 +161,11 @@ async def _query_height_rpc(
         if proc:
             proc.kill()
             await proc.wait()
+    except asyncio.CancelledError:
+        # Cancelled (e.g. the watchdog task): do not leave curl running.
+        if proc and proc.returncode is None:
+            proc.kill()
+        raise
     except Exception as e:
         logger.warning(f"curl fallback failed for height {height}: {e}")
 
@@ -162,6 +182,18 @@ def _tx_hash(txs: list[str] | None, tx_index: int) -> str | None:
         return None
 
 
+async def _fetch_with_retry(fetch: Callable[[], Awaitable[Any]], logger: logging.Logger, what: str) -> Any:
+    """Await fetch() until it returns a non-None result, retrying a few times with a short delay."""
+    for attempt in range(1, FETCH_RETRY_ATTEMPTS + 1):
+        result = await fetch()
+        if result is not None:
+            return result
+        if attempt < FETCH_RETRY_ATTEMPTS:
+            logger.warning(f"Fetching {what} failed (attempt {attempt}/{FETCH_RETRY_ATTEMPTS}), retrying")
+            await asyncio.sleep(FETCH_RETRY_DELAY_SECONDS)
+    return None
+
+
 async def process_missed_blocks(
     uri: str, start_height: int, end_height: int, raw_data_q: asyncio.Queue, logger: logging.Logger
 ) -> None:
@@ -172,9 +204,13 @@ async def process_missed_blocks(
     async with aiohttp.ClientSession() as session:
         # Get all new_report events from missed blocks
         all_new_reports = []
+        unchecked_heights: list[int] = []
         for height in range(start_height, end_height + 1):
-            block_events = await query_block_events(uri, height, logger, session)
+            block_events = await _fetch_with_retry(
+                lambda h=height: query_block_events(uri, h, logger, session), logger, f"block_results {height}"
+            )
             if not block_events:
+                unchecked_heights.append(height)
                 continue
 
             # Collect first: the block is only fetched for heights that contain a new_report.
@@ -186,13 +222,20 @@ async def process_missed_blocks(
             if not height_reports:
                 continue
 
-            txs = await query_block_txs(uri, height, logger, session)
+            txs = await _fetch_with_retry(
+                lambda h=height: query_block_txs(uri, h, logger, session), logger, f"block {height}"
+            )
+            if txs is None:
+                unchecked_heights.append(height)
+                continue
 
             for tx_index, event in height_reports:
                 tx_hash = _tx_hash(txs, tx_index)
                 if tx_hash is None:
                     # tx.hash keys the bridge journal, so never invent one.
                     logger.warning(f"Skipping new_report at height {height}: no tx hash for tx index {tx_index}")
+                    if height not in unchecked_heights:
+                        unchecked_heights.append(height)
                     continue
 
                 # Same shape as a live Tx frame so raw_data_queue_handler reads it unchanged.
@@ -204,6 +247,15 @@ async def process_missed_blocks(
                 attributes["tx.hash"] = [tx_hash]
 
                 all_new_reports.append({"height": height, "tx_index": tx_index, "attributes": attributes, "event": event})
+
+        if unchecked_heights:
+            heights = ", ".join(str(h) for h in unchecked_heights)
+            logger.error(f"Catch-up could not check reports at heights: {heights}")
+            await send_catchup_alert(
+                f"Catch-up could not fetch or decode these blocks, so their reports were NOT checked: {heights}",
+                "⚠️ **CATCH-UP INCOMPLETE**",
+                logger,
+            )
 
         # Sort all events chronologically by height, then by tx_index within same block
         all_new_reports.sort(key=lambda x: (x["height"], x["tx_index"]))
