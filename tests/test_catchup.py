@@ -1,109 +1,120 @@
-#!/usr/bin/env python3
-"""Test script to demonstrate the new catch-up implementation.
-This simulates how the catch-up would work when new_report events are found.
-"""
+"""Catch-up replay must emit the same frame shape the live websocket does."""
 
+import asyncio
+import base64
+import hashlib
 import json
-import subprocess
-from typing import Any
+import logging
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+from layer_values_monitor import catchup
+from layer_values_monitor.catchup import HeightTracker, process_missed_blocks
+from layer_values_monitor.monitor import raw_data_queue_handler
+
+import pytest
+
+LOG = logging.getLogger(__name__)
 
 
-async def query_block_events_test(uri: str, height: int) -> dict[str, Any] | None:
-    """Test version of query_block_events with curl fallback."""
-    rpc_url = f"http://{uri}"
-    payload = {"jsonrpc": "2.0", "method": "block_results", "params": {"height": str(height)}, "id": 1}
-
-    # Try curl command
-    try:
-        curl_cmd = ["curl", "-s", "-X", "POST", "-H", "Content-Type: application/json", "-d", json.dumps(payload), rpc_url]
-
-        result = subprocess.run(curl_cmd, capture_output=True, text=True, timeout=15)
-        if result.returncode == 0:
-            data = json.loads(result.stdout)
-            return data.get("result")
-        else:
-            print(f"curl failed for height {height}: {result.stderr}")
-    except Exception as e:
-        print(f"curl failed for height {height}: {e}")
-
-    return None
+@pytest.fixture
+def tx_frame():
+    """Captured live Tx frame carrying one new_report."""
+    return json.loads(Path(__file__).with_name("test_messages.json").read_text())[1]["result"]
 
 
-def simulate_catchup_process(start_height: int, end_height: int) -> None:
-    """Simulate the catch-up process."""
-    print(f"🔄 Simulating catch-up processing for blocks {start_height}-{end_height}")
-
-    # Step 1: Extract all new_report events from missed blocks
-    all_new_reports = []
-
-    for height in range(start_height, end_height + 1):
-        print(f"📡 Querying block {height}...")
-        # In real implementation, this would be: block_events = await query_block_events(uri, height, logger)
-        # For simulation, we'll just show the structure
-
-        # Simulate finding a new_report event every other block
-        if height % 2 == 0:
-            simulated_event = {
-                "height": height,
-                "attributes": {
-                    "new_report.query_id": ["83a7f3d48786a77045be336ef047a70203f8daa3a74ed8e0987e272a1466f606"],
-                    "new_report.value": ["2448.6"],
-                    "new_report.reporter": ["tellor1alcefjzkk37qmfrnel8q4eruyll0pc8arxhxxw"],
-                    "tx.height": [str(height)],
-                },
-                "event": {"type": "new_report"},
-            }
-            all_new_reports.append(simulated_event)
-            print(f"  ✅ Found new_report event at height {height}")
-        else:
-            print(f"  ⚪ No new_report event at height {height}")
-
-    # Step 2: Sort all events chronologically by height
-    all_new_reports.sort(key=lambda x: x["height"])
-
-    # Step 3: Process events in batches chronologically
-    BATCH_SIZE = 10
-    total_events = len(all_new_reports)
-
-    print(f"\n📊 Extracted {total_events} new_report events from {end_height - start_height + 1} blocks")
-
-    if total_events == 0:
-        print("ℹ️ No new_report events found in missed blocks - nothing to process")
-        return
-
-    for i in range(0, total_events, BATCH_SIZE):
-        batch = all_new_reports[i : i + BATCH_SIZE]
-        batch_heights = [event["height"] for event in batch]
-
-        print(
-            f"🔄 Processing batch {i // BATCH_SIZE + 1}: heights {min(batch_heights)}-"
-            f"{max(batch_heights)} ({len(batch)} events)"
-        )
-
-        # Process each event in the batch
-        for event_data in batch:
-            {"result": {"events": event_data["attributes"], "data": {"type": "tendermint/event/NewBlockEvents"}}}
-            query_id_short = event_data["attributes"]["new_report.query_id"][0][:12]
-            print(f"  📤 Queued event from height {event_data['height']} with query_id {query_id_short}...")
-
-        # Small delay between batches
-        if i + BATCH_SIZE < total_events:
-            print("  ⏱️ Batch delay...")
-
-    print(f"✅ Completed processing {total_events} new_report events from blocks {start_height}-{end_height}")
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
 
 
-if __name__ == "__main__":
-    print("🧪 Testing New Catch-up Implementation")
-    print("=" * 50)
+def _sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest().upper()
 
-    # Test with a range of blocks
-    simulate_catchup_process(8500, 8520)
 
-    print("\n" + "=" * 50)
-    print("📋 Key Improvements Demonstrated:")
-    print("1. ✅ Extract all new_report events first")
-    print("2. ✅ Sort chronologically by height")
-    print("3. ✅ Process in batches to prevent queue overflow")
-    print("4. ✅ Handle case with no new_report events")
-    print("5. ✅ Robust curl-based block querying")
+def _with_reporter(tx_result: dict, reporter: str) -> dict:
+    result = deepcopy(tx_result)
+    for event in result["events"]:
+        if event["type"] == "new_report":
+            for attr in event["attributes"]:
+                if attr["key"] == "reporter":
+                    attr["value"] = reporter
+    return result
+
+
+def _patch_rpc(monkeypatch, results, txs):
+    monkeypatch.setattr(catchup, "query_block_events", AsyncMock(return_value={"txs_results": results}))
+    fetch_txs = AsyncMock(return_value=txs)
+    monkeypatch.setattr(catchup, "query_block_txs", fetch_txs)
+    return fetch_txs
+
+
+async def _consume(raw_q: asyncio.Queue) -> list:
+    batches: asyncio.Queue = asyncio.Queue()
+    await raw_data_queue_handler(raw_q, batches, None, LOG, HeightTracker(), max_iterations=raw_q.qsize())
+    reports = []
+    while not batches.empty():
+        for group in batches.get_nowait().values():
+            reports.extend(group)
+    return reports
+
+
+@pytest.mark.asyncio
+async def test_replayed_report_equals_live_report(tx_frame, monkeypatch):
+    """Replay of a block (pseudo-tx first, two reporters) yields the live NewReport for the live tx."""
+    tx = tx_frame["data"]["value"]["TxResult"]
+    height = int(tx["height"])
+    live_raw: asyncio.Queue = asyncio.Queue()
+    live_raw.put_nowait({"result": tx_frame})
+    [live] = await _consume(live_raw)
+
+    other_tx = b"another-reporter-tx"
+    # Index 0 is the injected vote-extension pseudo-tx: it has no events but is still index-aligned.
+    results = [{"events": None}, tx["result"], _with_reporter(tx["result"], "tellor1other")]
+    txs = [_b64(b"pseudo"), tx["tx"], _b64(other_tx)]
+    _patch_rpc(monkeypatch, results, txs)
+
+    replay_raw: asyncio.Queue = asyncio.Queue()
+    await process_missed_blocks("test.invalid", height, height, replay_raw, LOG)
+    replayed = await _consume(replay_raw)
+
+    assert live in replayed
+    assert live.tx_hash == _sha(base64.b64decode(tx["tx"]))
+    other = next(r for r in replayed if r.reporter == "tellor1other")
+    assert other.tx_hash == _sha(other_tx)
+    assert len(replayed) == 2
+
+
+@pytest.mark.asyncio
+async def test_block_fetched_only_for_heights_with_new_report(tx_frame, monkeypatch):
+    fetch_txs = _patch_rpc(monkeypatch, [{"events": [{"type": "transfer", "attributes": None}]}, None], [])
+    q: asyncio.Queue = asyncio.Queue()
+    await process_missed_blocks("test.invalid", 5, 6, q, LOG)
+    fetch_txs.assert_not_awaited()
+    assert q.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("txs", [None, []])
+async def test_missing_block_or_hash_index_skips_with_warning(tx_frame, monkeypatch, txs):
+    tx = tx_frame["data"]["value"]["TxResult"]
+    _patch_rpc(monkeypatch, [tx["result"]], txs)
+    logger = MagicMock(spec=logging.Logger)
+    q: asyncio.Queue = asyncio.Queue()
+    await process_missed_blocks("test.invalid", 937502, 937502, q, logger)
+    assert q.empty(), "A report without a real tx hash must not be replayed"
+    assert any("937502" in str(c) for c in logger.warning.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_null_txs_results_and_attributes_are_tolerated(monkeypatch):
+    monkeypatch.setattr(catchup, "query_block_events", AsyncMock(return_value={"txs_results": None}))
+    q: asyncio.Queue = asyncio.Queue()
+    await process_missed_blocks("test.invalid", 1, 1, q, LOG)
+    assert q.empty()
+
+    _patch_rpc(monkeypatch, [{"events": [{"type": "new_report", "attributes": None}]}], [_b64(b"tx")])
+    await process_missed_blocks("test.invalid", 1, 1, q, LOG)
+    frame = q.get_nowait()
+    assert frame["result"]["events"]["tx.hash"] == [_sha(b"tx")]
+    assert frame["result"]["events"]["tx.height"] == ["1"]

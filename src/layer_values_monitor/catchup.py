@@ -1,6 +1,8 @@
 """Catchup logic for processing missed blocks."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 from typing import Any
@@ -74,8 +76,25 @@ async def query_block_events(
     uri: str, height: int, logger: logging.Logger, session: aiohttp.ClientSession | None = None
 ) -> dict[str, Any] | None:
     """Query block events for a specific height via RPC with fallback to curl."""
+    return await _query_height_rpc(uri, "block_results", height, logger, session)
+
+
+async def query_block_txs(
+    uri: str, height: int, logger: logging.Logger, session: aiohttp.ClientSession | None = None
+) -> list[str] | None:
+    """Return the block's raw txs (base64), index-aligned with block_results' txs_results."""
+    result = await _query_height_rpc(uri, "block", height, logger, session)
+    if not result:
+        return None
+    return ((result.get("block") or {}).get("data") or {}).get("txs") or []
+
+
+async def _query_height_rpc(
+    uri: str, method: str, height: int, logger: logging.Logger, session: aiohttp.ClientSession | None = None
+) -> dict[str, Any] | None:
+    """Call a height-keyed JSON-RPC method, falling back to curl."""
     rpc_url = f"http://{uri}"
-    payload = {"jsonrpc": "2.0", "method": "block_results", "params": {"height": str(height)}, "id": 1}
+    payload = {"jsonrpc": "2.0", "method": method, "params": {"height": str(height)}, "id": 1}
 
     async def _query_with_session(sess: aiohttp.ClientSession) -> dict[str, Any] | None:
         try:
@@ -133,6 +152,16 @@ async def query_block_events(
     return None
 
 
+def _tx_hash(txs: list[str] | None, tx_index: int) -> str | None:
+    """CometBFT tx hash (uppercase hex sha256 of the raw tx), or None if the index is unavailable."""
+    if txs is None or tx_index >= len(txs):
+        return None
+    try:
+        return hashlib.sha256(base64.b64decode(txs[tx_index])).hexdigest().upper()
+    except (ValueError, TypeError):
+        return None
+
+
 async def process_missed_blocks(
     uri: str, start_height: int, end_height: int, raw_data_q: asyncio.Queue, logger: logging.Logger
 ) -> None:
@@ -148,23 +177,33 @@ async def process_missed_blocks(
             if not block_events:
                 continue
 
-            txs_results = block_events.get("txs_results", [])
-
-            for tx_index, tx_result in enumerate(txs_results):
-                tx_events = tx_result.get("events", [])
-                for event in tx_events:
+            # Collect first: the block is only fetched for heights that contain a new_report.
+            height_reports = []
+            for tx_index, tx_result in enumerate(block_events.get("txs_results") or []):
+                for event in (tx_result or {}).get("events") or []:
                     if event.get("type") == "new_report":
-                        attributes = {}
-                        for attr in event.get("attributes", []):
-                            key = attr["key"]
-                            value = attr["value"]
-                            attributes[key] = [value]
+                        height_reports.append((tx_index, event))
+            if not height_reports:
+                continue
 
-                        attributes["tx.height"] = [str(height)]
+            txs = await query_block_txs(uri, height, logger, session)
 
-                        all_new_reports.append(
-                            {"height": height, "tx_index": tx_index, "attributes": attributes, "event": event}
-                        )
+            for tx_index, event in height_reports:
+                tx_hash = _tx_hash(txs, tx_index)
+                if tx_hash is None:
+                    # tx.hash keys the bridge journal, so never invent one.
+                    logger.warning(f"Skipping new_report at height {height}: no tx hash for tx index {tx_index}")
+                    continue
+
+                # Same shape as a live Tx frame so raw_data_queue_handler reads it unchanged.
+                attributes = {}
+                for attr in event.get("attributes") or []:
+                    if attr.get("key") is not None:
+                        attributes[f"new_report.{attr['key']}"] = [attr.get("value")]
+                attributes["tx.height"] = [str(height)]
+                attributes["tx.hash"] = [tx_hash]
+
+                all_new_reports.append({"height": height, "tx_index": tx_index, "attributes": attributes, "event": event})
 
         # Sort all events chronologically by height, then by tx_index within same block
         all_new_reports.sort(key=lambda x: (x["height"], x["tx_index"]))

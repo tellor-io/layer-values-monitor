@@ -686,3 +686,63 @@ async def test_idle_timeout_flushes_last_batch_without_next_event(mock_logger):
             await handler
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+async def test_same_height_duplicate_after_idle_flush_is_not_reinspected(mock_logger):
+    """Dedup is per height: an idle-timeout flush must not make a replayed identical event count again."""
+    raw_data_q = asyncio.Queue()
+    new_reports_q = asyncio.Queue()
+    event = _report_event(100, "eth_usd", "0x1", "reporter1", "hash1")
+
+    with patch("layer_values_monitor.monitor.BATCH_TIMEOUT_SECONDS", 0.05):
+        handler = asyncio.create_task(
+            raw_data_queue_handler(raw_data_q, new_reports_q, None, mock_logger, HeightTracker(), max_iterations=2)
+        )
+        await raw_data_q.put(event)
+        await asyncio.wait_for(new_reports_q.get(), timeout=5)
+        await raw_data_q.put(event)
+        await asyncio.wait_for(handler, timeout=5)
+
+    assert new_reports_q.empty(), "The identical same-height event was inspected a second time"
+
+
+@pytest.mark.asyncio
+async def test_same_height_duplicate_after_size_flush_is_not_reinspected(mock_logger):
+    """A size-threshold flush must not reset dedup either."""
+    raw_data_q = asyncio.Queue()
+    new_reports_q = asyncio.Queue()
+    event = _report_event(100, "eth_usd", "0x1", "reporter1", "hash1")
+    for _ in range(2):
+        raw_data_q.put_nowait(event)
+
+    with patch("layer_values_monitor.monitor.MAX_BATCH_SIZE", 1):
+        await raw_data_queue_handler(raw_data_q, new_reports_q, None, mock_logger, HeightTracker(), max_iterations=2)
+
+    assert new_reports_q.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_same_height_duplicate_after_aggregate_flush_is_not_reinspected(mock_logger):
+    """An aggregate-report flush must not reset dedup."""
+    raw_data_q = asyncio.Queue()
+    new_reports_q = asyncio.Queue()
+    agg_reports_q = asyncio.Queue()
+    event = _report_event(100, "eth_usd", "0x1", "reporter1", "hash1")
+    aggregate = {
+        "result": {
+            "events": {
+                "aggregate_report.query_id": ["eth_usd"],
+                "aggregate_report.query_data": ["0x"],
+                "aggregate_report.value": ["0x1"],
+                "aggregate_report.aggregate_power": ["1"],
+                "aggregate_report.micro_report_height": ["99"],
+            }
+        }
+    }
+    for item in (event, aggregate, event):
+        raw_data_q.put_nowait(item)
+
+    await raw_data_queue_handler(raw_data_q, new_reports_q, agg_reports_q, mock_logger, HeightTracker(), max_iterations=3)
+
+    assert new_reports_q.qsize() == 1

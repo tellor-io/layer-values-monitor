@@ -12,11 +12,11 @@ from typing import Any
 
 from layer_values_monitor.alert_state import get_alert_state_tracker
 from layer_values_monitor.bridge_ledger import (
-    DEFAULT_RECONCILE_INTERVAL,
     STATUS_BAD,
     STATUS_GOOD,
     STATUS_UNVERIFIED,
     get_bridge_ledger,
+    get_reconcile_interval,
 )
 from layer_values_monitor.bridge_networks import resolve_bridge_chain_id, resolve_contract_address
 from layer_values_monitor.catchup import HeightTracker, get_current_height, process_missed_blocks, query_block_events
@@ -83,6 +83,8 @@ WS_PING_TIMEOUT_SECONDS = 60.0
 # and flushes via height-advance, so this timeout never delays those batches.
 BATCH_TIMEOUT_SECONDS = 30.0
 MAX_BATCH_SIZE = 25
+# NewBlock frames carry the whole block; the websockets default (1 MiB) closes the socket with 1009.
+WS_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
 class WebSocketSubscriptionError(RuntimeError):
@@ -483,6 +485,7 @@ async def listen_to_websocket_events(
                 ws_uri,
                 ping_interval=WS_PING_INTERVAL_SECONDS,
                 ping_timeout=WS_PING_TIMEOUT_SECONDS,
+                max_size=WS_MAX_MESSAGE_BYTES,
             ) as websocket:
                 await _subscribe_to_queries(websocket, queries, q, logger)
 
@@ -493,6 +496,9 @@ async def listen_to_websocket_events(
                 # Stall watchdog state. Any inbound message (including the
                 # per-block NewBlock heartbeat) proves the stream is alive.
                 last_message_time = time.monotonic()
+                # A report in a block from before this subscription existed was not "missed" by it,
+                # so the gap check only judges blocks after the first heartbeat of this connection.
+                first_heartbeat_height: int | None = None
 
                 async def _stall_watchdog() -> None:
                     """Force a reconnect when the socket is silent or the attribute stream is wedged.
@@ -515,8 +521,14 @@ async def listen_to_websocket_events(
                         idle_for = time.monotonic() - last_message_time  # noqa: B023
                         if idle_for < WS_STALL_TIMEOUT_SECONDS:
                             observed = height_tracker.last_observed_height
-                            if observed > height_tracker.last_height + 2:
-                                check_height = observed - 2
+                            check_height = observed - 2
+                            # Late binding is intended here too (see idle_for).
+                            first_seen = first_heartbeat_height  # noqa: B023
+                            if (
+                                observed > height_tracker.last_height + 2
+                                and first_seen is not None
+                                and check_height > first_seen
+                            ):
                                 block_events = await query_block_events(uri, check_height, logger)
                                 if _block_has_new_report(block_events):
                                     logger.warning(
@@ -553,12 +565,14 @@ async def listen_to_websocket_events(
                         if (result.get("data") or {}).get("type") == "tendermint/event/NewBlock":
                             # Heartbeat only: record the tip for the stall watchdog.
                             # The catch-up cursor stays where reports were actually queued.
-                            block_heights = (result.get("events") or {}).get("block.height")
-                            if block_heights:
-                                try:
-                                    height_tracker.observe(int(block_heights[0]))
-                                except (ValueError, TypeError):
-                                    pass
+                            try:
+                                heartbeat_height = int(result["data"]["value"]["block"]["header"]["height"])
+                            except (KeyError, ValueError, TypeError):
+                                # Malformed frame: ignore it, keep the connection.
+                                continue
+                            if first_heartbeat_height is None:
+                                first_heartbeat_height = heartbeat_height
+                            height_tracker.observe(heartbeat_height)
                             continue
 
                         logger.debug(f"Raw WebSocket response: {json.dumps(parsed_response)[:500]}")
@@ -662,7 +676,6 @@ async def raw_data_queue_handler(
                     logger,
                     reason="idle timeout",
                 )
-                seen_new_report_events.clear()
                 last_batch_time = time.time()
             continue
         iterations += 1
@@ -713,6 +726,8 @@ async def raw_data_queue_handler(
 
                 # Process previous height's reports
                 if current_height is not None and height > current_height:
+                    # Dedup is per height: flushes within a height must not forget what was inspected.
+                    seen_new_report_events.clear()
                     if len(reports_collections) > 0:
                         await _flush_new_report_batch(
                             reports_collections,
@@ -722,7 +737,6 @@ async def raw_data_queue_handler(
                             logger,
                             reason="height advanced",
                         )
-                        seen_new_report_events.clear()
 
                     current_height = height
                     height_tracker.update(height)
@@ -775,7 +789,6 @@ async def raw_data_queue_handler(
                         logger,
                         reason="batch threshold",
                     )
-                    seen_new_report_events.clear()
                     last_batch_time = time.time()
 
             except (KeyError, IndexError) as e:
@@ -793,7 +806,6 @@ async def raw_data_queue_handler(
                     logger,
                     reason="aggregate report",
                 )
-                seen_new_report_events.clear()
 
             try:
                 height = current_height
@@ -829,7 +841,6 @@ async def raw_data_queue_handler(
             logger,
             reason="cleanup",
         )
-        seen_new_report_events.clear()
 
 
 async def inspect_reports(
@@ -1976,7 +1987,7 @@ async def inspect_trbbridge_reports(
         if verdict == "pending":
             # Due on the next reconciler cycle, which runs the 60s confirm. No dispute
             # and no Discord alert on this path — the new-report queue is not held.
-            interval = float(os.getenv("BRIDGE_RECONCILE_INTERVAL", str(DEFAULT_RECONCILE_INTERVAL)))
+            interval = get_reconcile_interval()
             ledger.upsert_report(
                 tx_hash=r.tx_hash,
                 query_id=query_id,

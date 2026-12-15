@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from layer_values_monitor.catchup import HeightTracker
 from layer_values_monitor.monitor import (
+    WS_MAX_MESSAGE_BYTES,
     WS_PING_INTERVAL_SECONDS,
     WS_PING_TIMEOUT_SECONDS,
     WebSocketSubscriptionError,
@@ -40,6 +41,7 @@ async def test_websocket_connection(mock_websockets_connect, mock_websocket, eve
         "ws://test-server.com/websocket",
         ping_interval=WS_PING_INTERVAL_SECONDS,
         ping_timeout=WS_PING_TIMEOUT_SECONDS,
+        max_size=WS_MAX_MESSAGE_BYTES,
     )
     mock_websocket.send.assert_called_once_with(expected_query)
 
@@ -181,14 +183,17 @@ async def test_subscription_errors_after_retry_limit(event_queue):
 
 
 def _heartbeat_message(height: int) -> str:
-    """Build a tm.event='NewBlock' heartbeat payload."""
+    """Build a tm.event='NewBlock' heartbeat payload (CometBFT 0.38 shape: no block.height event)."""
     return json.dumps(
         {
             "jsonrpc": "2.0",
             "id": 1,
             "result": {
-                "events": {"block.height": [str(height)], "tm.event": ["NewBlock"]},
-                "data": {"type": "tendermint/event/NewBlock"},
+                "events": {"tm.event": ["NewBlock"]},
+                "data": {
+                    "type": "tendermint/event/NewBlock",
+                    "value": {"block": {"header": {"height": str(height)}}},
+                },
             },
         }
     )
@@ -339,12 +344,14 @@ async def test_partial_wedge_reconnects_when_gap_block_has_a_report(
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
     messages = [ack]
+    heights = [109]  # first heartbeat is 110; later blocks are judged
 
     async def mock_recv():
         if messages:
             return messages.pop(0)
         await asyncio.sleep(0.05)
-        return _heartbeat_message(110)
+        heights.append(heights[-1] + 1)
+        return _heartbeat_message(heights[-1])
 
     mock_websocket.recv.side_effect = mock_recv
     closed = asyncio.Event()
@@ -370,7 +377,7 @@ async def test_partial_wedge_reconnects_when_gap_block_has_a_report(
         await asyncio.wait_for(closed.wait(), timeout=10)
 
     query.assert_awaited()
-    assert query.await_args.args[1] == height_tracker.last_observed_height - 2
+    assert query.await_args.args[1] > 110, "Only blocks after the first heartbeat may be judged"
     assert any("forcing reconnect" in str(call) for call in logger.warning.call_args_list)
 
     listener_task.cancel()
@@ -416,3 +423,66 @@ async def test_partial_wedge_holds_when_gap_block_has_no_report(
             await listener_task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+async def test_gap_check_ignores_blocks_from_before_the_subscription(
+    mock_websockets_connect, mock_websocket, event_queue
+):
+    """Right after connecting, a report in a pre-subscription block is not a missed one."""
+    ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+    messages = [ack]
+
+    async def mock_recv():
+        if messages:
+            return messages.pop(0)
+        await asyncio.sleep(0.05)
+        return _heartbeat_message(110)  # tip never moves past the first heartbeat
+
+    mock_websocket.recv.side_effect = mock_recv
+    mock_websocket.close = AsyncMock()
+
+    with (
+        patch("layer_values_monitor.monitor.WS_STALL_TIMEOUT_SECONDS", 2.0),
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=None)),
+        patch("layer_values_monitor.monitor.query_block_events", AsyncMock(return_value=_block_with_new_report())) as q,
+    ):
+        listener_task = asyncio.create_task(
+            listen_to_websocket_events("test-server.com", ["tm.event='NewBlock'"], event_queue, mock_logger, HeightTracker())
+        )
+        await asyncio.sleep(1.5)
+        q.assert_not_awaited()
+        mock_websocket.close.assert_not_awaited()
+        listener_task.cancel()
+        try:
+            await listener_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_malformed_heartbeat_is_ignored_without_dropping_connection(
+    mock_websockets_connect, mock_websocket, event_queue
+):
+    """A NewBlock frame without a usable header height must not close the socket or move the cursor."""
+    ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def frame(value):
+        return json.dumps({"result": {"data": {"type": "tendermint/event/NewBlock", "value": value}}})
+
+    bad = [frame(None), frame({}), frame({"block": {"header": {"height": "abc"}}}), frame({"block": None})]
+    mock_websocket.recv.side_effect = _drain_then_hang([ack, *bad, _heartbeat_message(7)])
+    height_tracker = HeightTracker()
+    listener_task = asyncio.create_task(
+        listen_to_websocket_events("test-server.com", ["tm.event='NewBlock'"], event_queue, mock_logger, height_tracker)
+    )
+    await asyncio.sleep(0.1)
+
+    assert height_tracker.last_observed_height == 7, "Frames after a malformed one must still be processed"
+    assert event_queue.empty()
+    assert mock_websockets_connect.call_count == 1, "Malformed frames must not force a reconnect"
+    listener_task.cancel()
+    try:
+        await listener_task
+    except asyncio.CancelledError:
+        pass
