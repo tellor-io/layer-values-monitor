@@ -116,6 +116,9 @@ def deprecated_query_type_alert(
     send_discord_msg(alert_msg, description=description)
 
 
+MAX_ALERT_VALUE_CHARS = 300
+
+
 def bridge_ledger_alert(description: str, details: dict) -> None:
     """Send a bridge verification alert (unverified / deadline / resolved).
 
@@ -124,7 +127,13 @@ def bridge_ledger_alert(description: str, details: dict) -> None:
         details: field-name -> value pairs rendered as bold markdown lines
 
     """
-    msg = "\n".join(f"**{k}:** {v}" for k, v in details.items())
+    # Discord rejects messages over 2000 characters, and reported strings are reporter-controlled:
+    # without a cap, an oversized value would suppress the alert about its own bad report.
+    def clip(value: object) -> str:
+        text = str(value)
+        return text if len(text) <= MAX_ALERT_VALUE_CHARS else text[:MAX_ALERT_VALUE_CHARS] + "…"
+
+    msg = "\n".join(f"**{k}:** {clip(v)}" for k, v in details.items())
     generic_alert(msg, description=description)
 
 

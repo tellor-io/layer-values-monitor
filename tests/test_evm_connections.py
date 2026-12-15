@@ -26,11 +26,12 @@ class FakeWeb3:
         self.eth = FakeEth(provider)
 
     @staticmethod
-    def HTTPProvider(url):  # noqa: N802 - mirrors web3's API name
+    def HTTPProvider(url, **kwargs):  # noqa: N802 - mirrors web3's API name
+        EC_STATE["provider_kwargs"].append(kwargs)
         return url
 
 
-EC_STATE = {"fail": set(), "chain_id": 1, "chain_by_url": {}}
+EC_STATE = {"fail": set(), "chain_id": 1, "chain_by_url": {}, "provider_kwargs": []}
 
 
 @pytest.fixture(autouse=True)
@@ -38,6 +39,7 @@ def fake_web3(monkeypatch):
     EC_STATE["fail"] = set()
     EC_STATE["chain_id"] = 1
     EC_STATE["chain_by_url"] = {}
+    EC_STATE["provider_kwargs"] = []
     monkeypatch.setattr(ec, "Web3", FakeWeb3)
     # A developer's .env leaks in via conftest's load_dotenv — URL resolution must be deterministic.
     for name in ("EVM_RPC_URLS", "EVM_RPC_URLS_1", "EVM_RPC_URLS_11155111", "INFURA_API_KEY"):
@@ -111,3 +113,12 @@ class TestPlainEvmRpcUrls:
         w3 = ec.get_web3_connection(1)
         assert w3 is not None
         assert w3.provider == "https://right-chain-specific.example"
+
+
+def test_providers_use_short_timeout_and_no_builtin_retries(url_list):
+    """fetch_deposit retries and rotates, so a slow endpoint must fail fast (not block for minutes)."""
+    ec.get_web3_connection(1)
+    ec.get_web3_connection(1, custom_rpc_url="https://custom.example")
+    assert EC_STATE["provider_kwargs"]
+    for kwargs in EC_STATE["provider_kwargs"]:
+        assert kwargs == {"request_kwargs": {"timeout": 10}, "exception_retry_configuration": None}

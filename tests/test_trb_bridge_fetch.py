@@ -1,8 +1,10 @@
-"""Tests for the hardened deposits() fetch (retry, sanity, anchor fallback)."""
+"""Tests for the hardened deposits() fetch (retry, sanity, finalized anchor) and the verdict helper."""
 
+import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from layer_values_monitor.trb_bridge import ZERO_ADDRESS, fetch_deposit, is_zero_struct
+from layer_values_monitor.trb_bridge import ZERO_ADDRESS, fetch_deposit, get_bridge_verdict, is_zero_struct
 
 import pytest
 
@@ -51,24 +53,66 @@ async def test_fetch_zero_struct_is_not_a_trusted_value():
     assert fn.call.call_count == 1  # sanity answer is definitive: no retry storm
 
 
+def make_finalized_w3(deposit, finalized_ts, number=500):
+    """Fake Web3 with a finalized block at finalized_ts; deposits().call returns `deposit`."""
+    w3, fn = make_w3([deposit] * 10)
+    w3.eth.get_block.return_value = {"timestamp": finalized_ts, "number": number}
+    return w3, fn
+
+
 @pytest.mark.asyncio
-async def test_fetch_finalized_rejected_falls_back_to_latest():
-    """An anchor rejection gets one un-anchored retry inside the same attempt (G5 trap)."""
-
-    def call_side_effect(*args, **kwargs):
-        if "block_identifier" in kwargs:
-            raise Exception("unknown block tag: finalized")
-        return (*REAL, 8015886)
-
-    w3, fn = make_w3(call_side_effect)
+async def test_fetch_finalized_rejected_is_a_failed_attempt_without_fallback():
+    """A provider that rejects the finalized tag fails the attempt; no un-anchored read is made."""
+    w3, fn = make_w3([(*REAL, 8015886)])
+    w3.eth.get_block.side_effect = Exception("unknown block tag: finalized")
     deposit, kind = await fetch_deposit(
-        lambda attempt: w3, CONTRACT, 9, anchor="finalized", sleep=instant_sleep, logger=MagicMock()
+        lambda attempt: w3, CONTRACT, 9, finalized_after=100.0, sleep=instant_sleep, logger=MagicMock()
     )
-    assert kind == "ok"
-    assert deposit == REAL
-    assert fn.call.call_count == 2
-    fn.call.assert_any_call(block_identifier="finalized")
-    fn.call.assert_any_call()
+    assert (deposit, kind) == (None, "rpc_error")
+    fn.call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fetch_finalized_reads_at_block_number():
+    w3, fn = make_finalized_w3((*REAL, 8015886), finalized_ts=200, number=777)
+    deposit, kind = await fetch_deposit(
+        lambda attempt: w3, CONTRACT, 9, finalized_after=100.0, sleep=instant_sleep, logger=MagicMock()
+    )
+    assert (deposit, kind) == (REAL, "ok")
+    fn.call.assert_called_once_with(block_identifier=777)
+    w3.eth.get_block.assert_called_once_with("finalized")
+
+
+@pytest.mark.asyncio
+async def test_fetch_finalized_too_old_is_not_final_and_never_reads():
+    w3, fn = make_finalized_w3((*REAL, 8015886), finalized_ts=99)
+    deposit, kind = await fetch_deposit(
+        lambda attempt: w3, CONTRACT, 9, finalized_after=100.0, sleep=instant_sleep, logger=MagicMock()
+    )
+    assert (deposit, kind) == (None, "not_final")
+    fn.call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fetch_non_int_timestamp_is_failed_attempt():
+    w3, fn = make_finalized_w3((*REAL, 8015886), finalized_ts="200")
+    deposit, kind = await fetch_deposit(
+        lambda attempt: w3, CONTRACT, 9, finalized_after=100.0, sleep=instant_sleep, logger=MagicMock()
+    )
+    assert (deposit, kind) == (None, "rpc_error")
+    fn.call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fetch_first_attempt_offsets_builder_attempts():
+    seen = []
+
+    def builder(attempt):
+        seen.append(attempt)
+        return None
+
+    await fetch_deposit(builder, CONTRACT, 9, first_attempt=1, sleep=instant_sleep, logger=MagicMock())
+    assert seen == [1, 2, 3]
 
 
 @pytest.mark.asyncio
@@ -297,3 +341,110 @@ def test_get_confirm_delay_s(monkeypatch):
     assert get_confirm_delay_s() == 5.0
     monkeypatch.setenv("BRIDGE_CONFIRM_SECONDS", "not-a-number")
     assert get_confirm_delay_s() == 60.0
+
+
+class TestConfirmReadIsConclusive:
+    """The confirm read needs finalized state no older than the report, not a second latest read."""
+
+    REPORTED = {"eth_address": REAL[0], "layer_address": REAL[1], "amount": REAL[2], "tip": REAL[3]}
+    REPORT_TS = 1000.0
+
+    async def verdict(self, builder, report_ts=REPORT_TS):
+        from layer_values_monitor.trb_bridge import get_bridge_verdict
+
+        return await get_bridge_verdict(
+            builder,
+            CONTRACT,
+            9,
+            self.REPORTED,
+            confirm_delay_s=0,
+            report_ts=report_ts,
+            sleep=instant_sleep,
+            logger=MagicMock(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_stale_primary_fresh_backup_that_matches_is_ok(self):
+        """Primary is stuck behind the deposit (zero struct, old finalized); backup is current."""
+        stale, _ = make_finalized_w3((ZERO_ADDRESS, "", 0, 0, 0), finalized_ts=500)
+        fresh, _ = make_finalized_w3((*REAL, 8015886), finalized_ts=2000)
+
+        def builder(attempt):
+            # first read at attempt 0 hits the primary; the confirm read starts at attempt 1
+            return stale if attempt % 2 == 0 else fresh
+
+        verdict, trusted = await self.verdict(builder)
+        assert verdict == "ok"
+        assert trusted == self.REPORTED
+
+    @pytest.mark.asyncio
+    async def test_single_stale_provider_stays_pending(self):
+        stale, fn = make_finalized_w3((ZERO_ADDRESS, "", 0, 0, 0), finalized_ts=500)
+        verdict, _ = await self.verdict(lambda attempt: stale)
+        assert verdict == "pending"
+
+    @pytest.mark.asyncio
+    async def test_fresh_finalized_zero_struct_is_bad(self):
+        fresh, _ = make_finalized_w3((ZERO_ADDRESS, "", 0, 0, 0), finalized_ts=2000)
+        verdict, trusted = await self.verdict(lambda attempt: fresh)
+        assert verdict == "bad"
+        assert trusted["amount"] == 0
+
+    @pytest.mark.asyncio
+    async def test_missing_report_ts_uses_entry_time(self):
+        """No report_ts: a finalized block older than 'now' is not conclusive."""
+        fresh, _ = make_finalized_w3((ZERO_ADDRESS, "", 0, 0, 0), finalized_ts=int(time.time()) - 600)
+        verdict, _ = await self.verdict(lambda attempt: fresh, report_ts=None)
+        assert verdict == "pending"
+
+
+@pytest.mark.asyncio
+async def test_event_loop_keeps_running_during_slow_synchronous_read():
+    """provider_builder/get_block/call are blocking HTTP; they must not freeze the loop."""
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    def slow_builder(attempt):
+        time.sleep(0.3)
+        w3, _ = make_w3([(*REAL, 8015886)])
+        return w3
+
+    task = asyncio.create_task(ticker())
+    deposit, kind = await fetch_deposit(slow_builder, CONTRACT, 9, sleep=instant_sleep, logger=MagicMock())
+    task.cancel()
+    assert kind == "ok"
+    assert ticks >= 10
+
+
+@pytest.mark.parametrize("raw", ["-5", "nan", "inf", "-inf"])
+def test_get_confirm_delay_s_rejects_negative_and_non_finite(monkeypatch, raw):
+    from layer_values_monitor.trb_bridge import get_confirm_delay_s
+
+    monkeypatch.setenv("BRIDGE_CONFIRM_SECONDS", raw)
+    assert get_confirm_delay_s() == 60.0
+
+
+@pytest.mark.asyncio
+async def test_confirm_read_starts_at_a_different_provider():
+    """The first read uses attempt 0; the confirm read must not begin with that same provider."""
+    attempts = []
+    zero = ("0x" + "0" * 40, "", 0, 0, 0)
+
+    def builder(attempt):
+        attempts.append(attempt)
+        w3, _ = make_w3(lambda *a, **k: zero)
+        w3.eth.get_block.return_value = {"number": 10, "timestamp": 2_000}
+        return w3
+
+    reported = {"eth_address": "0x" + "a" * 40, "layer_address": "tellor1x", "amount": 1, "tip": 0}
+    verdict, _ = await get_bridge_verdict(
+        builder, "0x" + "a" * 40, 7, reported, confirm_delay_s=0, report_ts=1_000, sleep=instant_sleep
+    )
+
+    assert verdict == "bad"
+    assert attempts == [0, 1]

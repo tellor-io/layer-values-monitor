@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import math
 import os
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -159,27 +161,70 @@ def decode_report_value(value_hex: str) -> tuple[str, str, int, int] | None:
         return None
 
 
+def _read_deposit_once(
+    provider_builder: Callable[[int], Web3 | None],
+    attempt: int,
+    contract_address: str,
+    deposit_id: int,
+    finalized_after: float | None,
+) -> tuple[str, Any]:
+    """One synchronous attempt (blocking HTTP: run it via asyncio.to_thread).
+
+    Returns ("ok", deposit_details) | ("too_old", None) | ("error", message).
+    """
+    try:
+        w3 = provider_builder(attempt)
+    except Exception as e:
+        return "error", f"provider build failed: {e}"
+    if w3 is None:
+        return "error", "no RPC provider available"
+
+    try:
+        contract: Contract = w3.eth.contract(address=Web3.to_checksum_address(contract_address), abi=DEPOSITS_ABI)
+        fn = contract.functions.deposits(deposit_id)
+        try:
+            if finalized_after is None:
+                return "ok", fn.call()
+            block = w3.eth.get_block("finalized")
+            timestamp = block["timestamp"]
+            if not isinstance(timestamp, int):
+                return "error", f"finalized block has a non-integer timestamp: {timestamp!r}"
+            if timestamp < finalized_after:
+                return "too_old", None
+            # Pin the read to that block's number so it cannot drift to a different head.
+            return "ok", fn.call(block_identifier=cast("BlockIdentifier", block["number"]))
+        except Exception as call_err:
+            return "error", f"deposits() call failed: {call_err}"
+    except Exception as e:
+        return "error", f"unexpected error: {e}"
+
+
 async def fetch_deposit(
     provider_builder: Callable[[int], Web3 | None],
     contract_address: str,
     deposit_id: int,
     *,
-    anchor: str | None = None,
+    finalized_after: float | None = None,
+    first_attempt: int = 0,
     sanity: bool = True,
     max_attempts: int = 3,
     backoff_s: tuple[float, ...] = (2.0, 6.0),
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     logger: Any = None,
 ) -> tuple[tuple | None, str]:
-    """Hardened deposits(depositId) read: retries, provider rotation, anchor fallback, sanity check.
+    """Hardened deposits(depositId) read: retries, provider rotation, finality anchor, sanity check.
 
     Args:
-        provider_builder: callable(attempt: int) -> Web3 | None. Called once per attempt so the
-            caller can fail over to a different provider on retries.
+        provider_builder: callable(attempt: int) -> Web3 | None. Called once per attempt (as
+            first_attempt + i) so the caller can fail over to a different provider on retries.
         contract_address: TRBBridge contract address.
         deposit_id: deposit ID from the query data.
-        anchor: block_identifier for the read (e.g. "finalized"). Providers that reject the
-            anchor get exactly one automatic un-anchored retry before the attempt counts as failed.
+        finalized_after: unix time. When set, every attempt reads at the provider's finalized
+            block, and only if that block is at least this recent; an older block is not a
+            conclusive answer and the next provider is tried. There is no un-anchored fallback:
+            a provider that rejects the finalized tag is a failed attempt.
+        first_attempt: attempt number passed to provider_builder for the first try, so a
+            second read can start at a different provider than the first.
         sanity: when True, an all-zeros struct returns error_kind "zero_struct" instead of
             being handed back as if it were a real record.
         max_attempts: number of provider attempts before giving up.
@@ -189,67 +234,52 @@ async def fetch_deposit(
 
     Returns:
         (deposit, error_kind) with deposit = (sender, layer_recipient, amount, tip) on success
-        (None otherwise) and error_kind in {"ok", "zero_struct", "rpc_error"}. A missing
-        deposit reads as the zero struct, so it surfaces as "zero_struct", not a separate kind.
+        (None otherwise) and error_kind in {"ok", "zero_struct", "rpc_error", "not_final"}.
+        "not_final": no attempt was conclusive and at least one provider's finalized block
+        was older than finalized_after. A missing deposit reads as the zero struct, so it
+        surfaces as "zero_struct", not a separate kind.
 
     """
     if logger is None:
         logger = logging.getLogger(__name__)
 
     last_error: str | None = None
-    for attempt in range(max_attempts):
-        if attempt > 0:
-            await sleep(backoff_s[min(attempt - 1, len(backoff_s) - 1)])
+    too_old = False
+    for i in range(max_attempts):
+        if i > 0:
+            await sleep(backoff_s[min(i - 1, len(backoff_s) - 1)])
 
-        try:
-            w3 = provider_builder(attempt)
-        except Exception as e:
-            last_error = f"provider build failed: {e}"
-            logger.warning(f"deposit {deposit_id} attempt {attempt + 1}: {last_error}")
+        # provider_builder, get_block and call are blocking HTTP: keep them off the event loop.
+        outcome, payload = await asyncio.to_thread(
+            _read_deposit_once, provider_builder, first_attempt + i, contract_address, deposit_id, finalized_after
+        )
+        if outcome == "error":
+            last_error = payload
+            logger.warning(f"deposit {deposit_id} attempt {i + 1}: {last_error}")
             continue
-        if w3 is None:
-            last_error = "no RPC provider available"
-            logger.warning(f"deposit {deposit_id} attempt {attempt + 1}: {last_error}")
-            continue
-
-        try:
-            contract: Contract = w3.eth.contract(address=Web3.to_checksum_address(contract_address), abi=DEPOSITS_ABI)
-            fn = contract.functions.deposits(deposit_id)
-            try:
-                if anchor is not None:
-                    try:
-                        deposit_details = fn.call(block_identifier=cast("BlockIdentifier", anchor))
-                    except Exception as anchor_err:
-                        # Non-archive providers reject some block tags: one un-anchored retry.
-                        logger.warning(
-                            f"deposits({deposit_id}) rejected anchor '{anchor}' ({anchor_err}); retrying un-anchored"
-                        )
-                        deposit_details = fn.call()
-                else:
-                    deposit_details = fn.call()
-            except Exception as call_err:
-                last_error = f"deposits() call failed: {call_err}"
-                logger.warning(f"deposit {deposit_id} attempt {attempt + 1}: {last_error}")
-                continue
-
-            sender, layer_recipient, amount, tip, block_number = deposit_details
-
-            if sanity and is_zero_struct(deposit_details):
-                # Not a trusted value: either lagging node or deposit doesn't exist.
-                logger.warning(f"deposit {deposit_id}: zero-struct return, not treated as trusted value")
-                return None, "zero_struct"
-
-            logger.info(
-                f"Retrieved deposit {deposit_id} - Sender: {sender}, Layer_Addr: {layer_recipient}, "
-                f"Amount: {amount}, Tip: {tip}, Block Number: {block_number}"
-            )
-            return (str(sender).lower(), layer_recipient, int(amount), int(tip)), "ok"
-
-        except Exception as e:
-            last_error = f"unexpected error: {e}"
-            logger.warning(f"deposit {deposit_id} attempt {attempt + 1}: {last_error}")
+        if outcome == "too_old":
+            too_old = True
+            last_error = "finalized block older than the report"
+            logger.warning(f"deposit {deposit_id} attempt {i + 1}: {last_error}")
             continue
 
+        sender, layer_recipient, amount, tip, block_number = payload
+
+        if sanity and is_zero_struct(payload):
+            # Not a trusted value on a latest read (lagging node); conclusive on a finalized one.
+            logger.warning(f"deposit {deposit_id}: zero-struct return, not treated as trusted value")
+            return None, "zero_struct"
+
+        logger.info(
+            f"Retrieved deposit {deposit_id} - Sender: {sender}, Layer_Addr: {layer_recipient}, "
+            f"Amount: {amount}, Tip: {tip}, Block Number: {block_number}"
+        )
+        return (str(sender).lower(), layer_recipient, int(amount), int(tip)), "ok"
+
+    if too_old:
+        # Expected for the first ~15 minutes after a mismatched report, so not an error.
+        logger.info(f"deposit {deposit_id}: no provider has a finalized block newer than the report yet")
+        return None, "not_final"
     logger.error(f"deposit {deposit_id}: all {max_attempts} fetch attempts failed (last: {last_error})")
     return None, "rpc_error"
 
@@ -260,10 +290,13 @@ def get_confirm_delay_s(default: float = 60.0) -> float:
     if raw is None or not raw.strip():
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
-        logging.getLogger(__name__).warning(f"BRIDGE_CONFIRM_SECONDS={raw!r} is not a number; using {default}s")
+        value = float("nan")
+    if not math.isfinite(value) or value < 0:
+        logging.getLogger(__name__).warning(f"BRIDGE_CONFIRM_SECONDS={raw!r} is not a number >= 0; using {default}s")
         return default
+    return value
 
 
 async def get_bridge_verdict(
@@ -274,6 +307,7 @@ async def get_bridge_verdict(
     *,
     confirm: bool = True,
     confirm_delay_s: float | None = None,
+    report_ts: float | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     logger: Any = None,
 ) -> tuple[str, dict | None]:
@@ -282,7 +316,8 @@ async def get_bridge_verdict(
     First read is hardened (retry + provider rotation + zero-struct sanity). A match is an
     immediate "ok". With `confirm=True` (the reconciler), a zero struct or a mismatch waits
     `confirm_delay_s` then re-reads; the confirm result is the verdict. A confirm RPC loss
-    stays "unavailable". With `confirm=False` (Tier 1), a zero struct or a mismatch returns
+    stays "unavailable", and one that cannot reach a finalized block newer than the report is
+    "pending". With `confirm=False` (Tier 1), a zero struct or a mismatch returns
     "pending" immediately so the report consumer is not held for the confirm delay.
 
     Returns:
@@ -296,6 +331,7 @@ async def get_bridge_verdict(
         logger = logging.getLogger(__name__)
     if confirm_delay_s is None:
         confirm_delay_s = get_confirm_delay_s()
+    entered = time.time()
 
     deposit, kind = await fetch_deposit(provider_builder, contract_address, deposit_id, sanity=True, logger=logger)
 
@@ -315,10 +351,22 @@ async def get_bridge_verdict(
 
     # A lagging provider can read zero seconds after the deposit landed; the re-read is the guard.
     await sleep(confirm_delay_s)
-    deposit2, kind2 = await fetch_deposit(provider_builder, contract_address, deposit_id, sanity=True, logger=logger)
+    # An honest report can only describe a deposit that existed before it, so finalized state at or
+    # after the report time settles it, even with one provider. No report_ts: use now (conservative).
+    deposit2, kind2 = await fetch_deposit(
+        provider_builder,
+        contract_address,
+        deposit_id,
+        finalized_after=entered if report_ts is None else report_ts,
+        first_attempt=1,
+        sanity=True,
+        logger=logger,
+    )
 
     if kind2 == "rpc_error":
         return "unavailable", None
+    if kind2 == "not_final":
+        return "pending", observed
     if kind2 == "zero_struct":
         return "bad", zero_trusted_value()
     trusted2 = trusted_dict(deposit2)

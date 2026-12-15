@@ -11,6 +11,10 @@ from web3 import Web3
 
 logger = logging.getLogger(__name__)
 
+# fetch_deposit already retries and rotates providers, so one slow endpoint must fail fast and
+# web3's built-in exception retries (which add minutes of blocking) are off.
+_PROVIDER_KWARGS: dict = {"request_kwargs": {"timeout": 10}, "exception_retry_configuration": None}
+
 # Global cache for Web3 connections - shared across all modules
 _web3_cache: dict[int, Web3] = {}
 
@@ -56,7 +60,7 @@ def get_web3_connection(
     # Use custom URL if provided (bypass cache for one-time connections)
     if custom_rpc_url:
         try:
-            w3 = Web3(Web3.HTTPProvider(custom_rpc_url))
+            w3 = Web3(Web3.HTTPProvider(custom_rpc_url, **_PROVIDER_KWARGS))
             # Verify connection works
             _ = w3.eth.block_number
             logger.info(f"Created Web3 connection to chain {chain_id} via custom URL")
@@ -67,9 +71,11 @@ def get_web3_connection(
             return None
 
     # Return cached connection if available (retry attempts skip the stale cache)
-    if attempt == 0 and chain_id in _web3_cache:
+    # Single lookup: bridge reads run in threads, so another read may invalidate the entry meanwhile.
+    cached = _web3_cache.get(chain_id) if attempt == 0 else None
+    if cached is not None:
         logger.debug(f"Using cached Web3 connection for chain {chain_id}")
-        return _web3_cache[chain_id]
+        return cached
 
     # Build list of RPC URLs to try
     rpc_urls_to_try = []
@@ -126,7 +132,7 @@ def get_web3_connection(
     last_error = None
     for idx, (rpc_url, url_label) in enumerate(rpc_urls_to_try):
         try:
-            provider = Web3.HTTPProvider(rpc_url)
+            provider = Web3.HTTPProvider(rpc_url, **_PROVIDER_KWARGS)
             w3 = Web3(provider)
 
             # Verify connection works

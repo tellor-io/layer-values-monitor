@@ -226,3 +226,36 @@ class TestLegacySideTablesDropped:
         assert "meta" not in tables
         assert led.get("0xkeep")["status"] == "good"
         led.close()
+
+
+def test_migration_maps_mismatch_pending_to_unverified(tmp_path):
+    path = str(tmp_path / "old.db")
+    led = BridgeLedger(path)
+    insert(led, status="mismatch_pending", report_ts=time.time() - 100)
+    led.conn.execute("UPDATE bridge_deposits SET state_ts = 0")
+    led.conn.commit()
+    led.close()
+    reopened = BridgeLedger(path)
+    try:
+        assert reopened.get("0xtx1")["status"] == STATUS_UNVERIFIED
+        assert [r["tx_hash"] for r in reopened.due_for_recheck()] == ["0xtx1"]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("raw", [None, "", "  ", "2m", "nan", "inf", "0", "-5"])
+def test_reconcile_interval_bad_values_fall_back(monkeypatch, raw):
+    from layer_values_monitor.bridge_ledger import DEFAULT_RECONCILE_INTERVAL, get_reconcile_interval
+
+    if raw is None:
+        monkeypatch.delenv("BRIDGE_RECONCILE_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("BRIDGE_RECONCILE_INTERVAL", raw)
+    assert get_reconcile_interval() == DEFAULT_RECONCILE_INTERVAL
+
+
+def test_reconcile_interval_valid_value(monkeypatch):
+    from layer_values_monitor.bridge_ledger import get_reconcile_interval
+
+    monkeypatch.setenv("BRIDGE_RECONCILE_INTERVAL", "30")
+    assert get_reconcile_interval() == 30.0

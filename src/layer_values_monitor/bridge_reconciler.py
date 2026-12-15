@@ -15,17 +15,16 @@ Terminal statuses (good, bad) are never rechecked; rows are kept for audit
 import asyncio
 import json
 import logging
-import os
 import time
 
 from layer_values_monitor.bridge_ledger import (
-    DEFAULT_RECONCILE_INTERVAL,
     DISPUTE_WINDOW_HOURS,
     STATUS_BAD,
     STATUS_GOOD,
     STATUS_UNVERIFIED,
     BridgeLedger,
     get_bridge_ledger,
+    get_reconcile_interval,
 )
 from layer_values_monitor.bridge_networks import resolve_bridge_chain_id
 from layer_values_monitor.config_watcher import ConfigWatcher
@@ -37,7 +36,9 @@ from layer_values_monitor.trb_bridge import get_bridge_verdict, make_provider_bu
 
 DESC_RESOLVED = "🌉 **BRIDGE REPORT RESOLVED**"
 DESC_DISPUTED = "🌉 **BRIDGE REPORT DISPUTED**"
+DESC_BAD_NOT_DISPUTED = "🌉 **BRIDGE REPORT BAD: NO DISPUTE SENT, DISPUTE BY HAND IF WARRANTED**"
 DESC_LATE_VERDICT = "🌉 **BRIDGE LATE VERDICT: BAD (dispute window missed)**"
+DESC_LEDGER_UNAVAILABLE = "🚨 **BRIDGE LEDGER UNAVAILABLE, REPORTS NOT BEING VERIFIED**"
 DESC_ESCALATION = "🚨 **RPCs DOWN — BRIDGE REPORT ABOUT TO BE UNDISPUTABLE**"
 
 
@@ -81,12 +82,13 @@ async def _recheck_row(
     now = time.time() if now is None else now
 
     provider_builder = make_provider_builder(chain_id, logger=logger)
-    verdict, _trusted = await get_bridge_verdict(
+    verdict, trusted = await get_bridge_verdict(
         provider_builder,
         contract,
         deposit_id,
         reported,
         confirm_delay_s=confirm_delay_s,
+        report_ts=row["report_ts"],
         logger=logger,
     )
 
@@ -106,17 +108,21 @@ async def _recheck_row(
     if verdict == "bad":
         ledger.set_status(tx_hash, STATUS_BAD, error="confirm read still zero-struct/mismatch vs report")
         if now < row["report_ts"] + DISPUTE_WINDOW_HOURS * 3600:
-            queued = await _queue_dispute(row, disputes_q, config_watcher, logger)
-            if queued:
-                bridge_ledger_alert(
-                    DESC_DISPUTED,
-                    {
-                        "Tx Hash": tx_hash,
-                        "Deposit ID": deposit_id,
-                        "QueryId": row["query_id"],
-                        "Detail": "confirm read confirms mismatch; dispute queued",
-                    },
-                )
+            queued, reason, metrics = await _queue_dispute(row, disputes_q, config_watcher, logger)
+            # Alert-only operators must still hear about a confirmed bad report (dispute by hand).
+            if queued or metrics is None or metrics.alert_threshold > 0:
+                details = {
+                    "Tx Hash": tx_hash,
+                    "Deposit ID": deposit_id,
+                    "QueryId": row["query_id"],
+                    "Reporter": row["reporter"] or "?",
+                    "Power": row["power"] or "?",
+                    "Reported": reported,
+                    "On-chain": trusted,
+                    "Meta ID": row["meta_id"],
+                    "Detail": "confirm read confirms mismatch; dispute queued" if queued else f"no dispute sent: {reason}",
+                }
+                bridge_ledger_alert(DESC_DISPUTED if queued else DESC_BAD_NOT_DISPUTED, details)
         else:
             bridge_ledger_alert(
                 DESC_LATE_VERDICT,
@@ -130,6 +136,11 @@ async def _recheck_row(
             )
         return
 
+    if verdict == "pending":
+        # No finalized block newer than the report yet: not a failed read, so no retry bump.
+        ledger.set_status(tx_hash, STATUS_UNVERIFIED, error="waiting for a finalized block newer than the report")
+        return
+
     # "unavailable": RPC loss survives rotation; stay unverified and keep trying forever.
     ledger.set_status(tx_hash, STATUS_UNVERIFIED, error="rpc_error", bump_retries=True)
 
@@ -139,11 +150,12 @@ async def _queue_dispute(
     disputes_q: asyncio.Queue,
     config_watcher: ConfigWatcher | None,
     logger: logging.Logger,
-) -> bool:
-    """Queue a confirmed dispute using the existing category/fee logic. True when queued.
+) -> tuple[bool, str, Metrics | None]:
+    """Queue a confirmed dispute using the existing category/fee logic.
 
-    The caller has already marked the row `bad` — a disabled-dispute config (threshold 0.0)
-    still records the verdict, it just queues nothing.
+    Returns (queued, reason it was not queued, resolved metrics). The caller has already marked
+    the row `bad` — a disabled-dispute config (threshold 0.0) or a deprecated query type still
+    records the verdict, it just queues nothing.
     """
     from layer_values_monitor.dispute import determine_dispute_fee
 
@@ -154,15 +166,20 @@ async def _queue_dispute(
         except Exception as e:
             logger.error(f"bridge dispute: config lookup failed for {row['query_id'][:16]}...: {e}")
 
+    if config_watcher is not None and config_watcher.is_deprecated_query_type(row["query_type"]):
+        logger.info(f"bridge dispute {row['tx_hash'][:16]}: marked bad but query type is deprecated")
+        return False, "query type deprecated", metrics
+
     category = _equality_dispute_category(metrics)
     if category is None:
         logger.info(f"bridge dispute {row['tx_hash'][:16]}: marked bad but disputes disabled (threshold 0.0)")
-        return False
+        reason = "disputes disabled by config" if metrics is not None else "no config for the query type"
+        return False, reason, metrics
 
     fee = determine_dispute_fee(category, int(row["power"] or 0))
     await disputes_q.put(Msg(row["reporter"], row["query_id"], row["meta_id"], category, fee.__str__() + DENOM))
     logger.info(f"🌉 Bridge reconciler queued {category} dispute for {row['tx_hash'][:16]}... (fee {fee}{DENOM})")
-    return True
+    return True, "", metrics
 
 
 async def check_deadlines(
@@ -182,7 +199,10 @@ async def check_deadlines(
                 "Tx Hash": row["tx_hash"],
                 "Deposit ID": row["deposit_id"],
                 "QueryId": row["query_id"],
-                "Detail": f"all RPCs down; report unverified and about to become undisputable, {hours_left:.1f}h left",
+                "Detail": (
+                    f"no verdict yet (last error: {row['last_error']}); report unverified and "
+                    f"about to become undisputable, {hours_left:.1f}h left"
+                ),
             },
         )
         ledger.mark_escalated(row["tx_hash"])
@@ -202,7 +222,7 @@ async def run_reconcile_cycle(
     now = time.time() if now is None else now
     chain_id = chain_id if chain_id is not None else resolve_bridge_chain_id(logger=logger)
     if interval is None:
-        interval = float(os.getenv("BRIDGE_RECONCILE_INTERVAL", str(DEFAULT_RECONCILE_INTERVAL)))
+        interval = get_reconcile_interval()
 
     due = ledger.due_for_recheck(now=now, interval=interval)
     if due:
@@ -232,17 +252,34 @@ async def bridge_reconcile_loop(
 
     Runs one cycle immediately on start (check-on-start rule), then every interval.
     """
-    ledger = ledger if ledger is not None else get_bridge_ledger()
     if interval is None:
-        interval = float(os.getenv("BRIDGE_RECONCILE_INTERVAL", str(DEFAULT_RECONCILE_INTERVAL)))
-    logger.info(f"🌉 Bridge reconciler started (interval {interval:.0f}s, ledger: {ledger.path})")
+        interval = get_reconcile_interval()
+    logger.info(f"🌉 Bridge reconciler started (interval {interval:.0f}s)")
 
     first = True
+    open_failure_alerted = False
     while True:
         try:
             if not first:
                 await asyncio.sleep(interval)
             first = False
+            if ledger is None:
+                # Inside the loop: an unopenable ledger must not take down the whole monitor.
+                try:
+                    ledger = get_bridge_ledger()
+                except Exception as e:
+                    logger.error(f"Bridge reconciler cannot open the ledger, retrying in {interval:.0f}s: {e}")
+                    if not open_failure_alerted:
+                        open_failure_alerted = True
+                        try:
+                            bridge_ledger_alert(
+                                DESC_LEDGER_UNAVAILABLE,
+                                {"Detail": f"bridge reports are NOT being verified until the ledger opens: {e}"},
+                            )
+                        except Exception as alert_err:
+                            logger.error(f"Bridge ledger alert failed: {alert_err}")
+                    continue
+                logger.info(f"Bridge reconciler ledger: {ledger.path}")
             await run_reconcile_cycle(ledger, disputes_q, config_watcher, logger, interval=interval)
         except asyncio.CancelledError:
             logger.info("Bridge reconciler cancelled, shutting down")

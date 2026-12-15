@@ -11,6 +11,7 @@ Schema:
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -39,6 +40,24 @@ DEFAULT_LEDGER_PATH = os.path.join(
 def default_ledger_path() -> str:
     """Ledger path from BRIDGE_LEDGER_PATH env, default ./data/bridge_ledger.db."""
     return os.getenv("BRIDGE_LEDGER_PATH", DEFAULT_LEDGER_PATH)
+
+
+def get_reconcile_interval() -> float:
+    """Reconciler interval from BRIDGE_RECONCILE_INTERVAL; a bad value falls back to the default.
+
+    Must never raise: the reconciler shares a gather() with the whole monitor.
+    """
+    raw = os.getenv("BRIDGE_RECONCILE_INTERVAL")
+    if raw is None or not raw.strip():
+        return float(DEFAULT_RECONCILE_INTERVAL)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(f"BRIDGE_RECONCILE_INTERVAL={raw!r} is not a number > 0; using {DEFAULT_RECONCILE_INTERVAL}s")
+        return float(DEFAULT_RECONCILE_INTERVAL)
+    return value
 
 
 class BridgeLedger:
@@ -88,8 +107,10 @@ class BridgeLedger:
               WHEN 'verified_ok' THEN 'good' WHEN 'resolved_lag' THEN 'good'
               WHEN 'disputed' THEN 'bad'
               WHEN 'unverifiable' THEN 'unverified' WHEN 'expired_unresolved' THEN 'unverified'
+              WHEN 'mismatch_pending' THEN 'unverified'
               ELSE status END
-            WHERE status IN ('verified_ok','resolved_lag','disputed','unverifiable','expired_unresolved')
+            WHERE status IN ('verified_ok','resolved_lag','disputed','unverifiable','expired_unresolved',
+                             'mismatch_pending')
             """
         )
         self.conn.commit()

@@ -83,8 +83,7 @@ the env vars above are overrides, required only on chains without a built-in def
   (exact match only — layertest-8 and other testnets do NOT inherit these; set the env vars)
 
 For `tellor-1`, `CHAIN_ID` + `EVM_RPC_URLS` covers TokenBridgeV2. `layertest-5` also
-bakes in the Sepolia v1 address. On any other chain the env vars are required. A shared
-address (both env vars checksum-equal) is queried as TRBBridgeV2.
+bakes in the Sepolia v1 address. On any other chain the env vars are required.
 
 Startup gate: every configured bridge RPC (`EVM_RPC_URLS[_<chain>]` / Infura) is probed once at
 boot; an endpoint answering a different chain ID than the resolved `TRBBRIDGE_CHAIN_ID` is
@@ -108,11 +107,18 @@ for the reconciler. Tier 2 keeps the confirm read — a zero-struct or a mismatc
 - **Tier 2** (reconciler task) runs a cycle at startup, then every `BRIDGE_RECONCILE_INTERVAL`
   seconds: it re-reads every `unverified` row **forever** with the confirm read (no retry cap,
   no expiry — a late `bad` inside the 12h window disputes, one after the window alerts
-  "LATE VERDICT"). Dispute latency for a stream mismatch is one reconcile interval plus the
-  confirm delay. It escalates once per row ~10h in with an "RPCs DOWN — ABOUT TO BE UNDISPUTABLE" alert.
+  "LATE VERDICT"). It escalates once per row ~10h in with an "RPCs DOWN — ABOUT TO BE UNDISPUTABLE" alert.
+- **Confirm read**: it reads the provider's `finalized` block and accepts it only if that block is
+  no older than the report (an honest report can only describe a deposit that already existed),
+  so a lagging node cannot cause a dispute. On Ethereum a dispute therefore normally follows
+  roughly 15 to 20 minutes after the report. If no provider has such a finalized block yet, or
+  none supports the `finalized` tag, the row stays `unverified` and is retried.
+- **Alert-only mode** (disputes disabled, deprecated query type, or no config): a confirmed `bad`
+  report still sends a Discord alert (unless the type's `alert_threshold` is 0) with reporter, power, reported and
+  on-chain values and Meta ID so you can dispute by hand.
 - `BRIDGE_LEDGER_PATH` - Ledger SQLite path (default: `./data/bridge_ledger.db`)
-- `BRIDGE_RECONCILE_INTERVAL` - Seconds between reconciler cycles (default: `120`)
-- `BRIDGE_CONFIRM_SECONDS` - Confirm re-read delay before a zero/mismatch goes `bad` (default: `60`)
+- `BRIDGE_RECONCILE_INTERVAL` - Seconds between reconciler cycles (default: `120`; an invalid value falls back with a warning)
+- `BRIDGE_CONFIRM_SECONDS` - Delay before the confirm re-read of a zero/mismatch (default: `60`, must be >= 0)
 
 Note: bridge **auto-dispute** requires the equality dispute threshold to be enabled
 (`warning_threshold = 1.0` in `[queries.trbbridgev2.defaults]`, per LVM threshold semantics —
