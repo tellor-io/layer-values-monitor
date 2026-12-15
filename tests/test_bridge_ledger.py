@@ -54,19 +54,20 @@ class TestBridgeDeposits:
     def test_upsert_is_idempotent_by_tx_hash(self, ledger):
         """Catch-up replay of the same report must not reset an advanced status."""
         assert insert(ledger, status=STATUS_UNVERIFIED) is True
-        ledger.set_status("0xtx1", STATUS_BAD)
+        ledger.set_status(ledger.get("0xtx1")["id"], STATUS_BAD)
         assert insert(ledger, status=STATUS_GOOD) is False
         assert ledger.get("0xtx1")["status"] == STATUS_BAD
 
     def test_set_status_transitions_and_retries(self, ledger):
         insert(ledger)
-        ledger.set_status("0xtx1", STATUS_UNVERIFIED, error="rpc_error")
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.set_status(row_id, STATUS_UNVERIFIED, error="rpc_error")
         row = ledger.get("0xtx1")
         assert row["status"] == STATUS_UNVERIFIED
         assert row["last_error"] == "rpc_error"
         assert row["retries"] == 0
 
-        ledger.set_status("0xtx1", STATUS_UNVERIFIED, bump_retries=True)
+        ledger.set_status(row_id, STATUS_UNVERIFIED, bump_retries=True)
         assert ledger.get("0xtx1")["retries"] == 1
 
     def test_due_for_recheck_only_unverified(self, ledger):
@@ -100,14 +101,14 @@ class TestBridgeDeposits:
         rows = ledger.near_deadline(now=time.time(), hours=12, margin=2)
         assert [r["tx_hash"] for r in rows] == ["0xa"]
 
-        ledger.mark_escalated("0xa")
+        ledger.mark_escalated(ledger.get("0xa")["id"])
         assert ledger.near_deadline(now=time.time(), hours=12, margin=2) == []
 
     def test_persistence_across_reopen(self, tmp_path):
         path = str(tmp_path / "reopen.db")
         led = BridgeLedger(path)
         insert(led, tx_hash="0xpersist")
-        led.set_status("0xpersist", STATUS_BAD)
+        led.set_status(led.get("0xpersist")["id"], STATUS_BAD)
         led.close()
 
         led2 = BridgeLedger(path)
@@ -115,6 +116,115 @@ class TestBridgeDeposits:
         assert row is not None
         assert row["status"] == STATUS_BAD
         led2.close()
+
+
+OLD_DDL = """
+CREATE TABLE bridge_deposits (
+    tx_hash TEXT PRIMARY KEY, query_id TEXT NOT NULL, query_type TEXT NOT NULL, contract_address TEXT,
+    deposit_id INTEGER, reported_json TEXT, status TEXT NOT NULL, state_ts REAL NOT NULL,
+    report_ts REAL NOT NULL, retries INTEGER NOT NULL DEFAULT 0, last_error TEXT, reporter TEXT,
+    power TEXT, meta_id TEXT, escalated INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def make_old_db(path, rows=2):
+    conn = sqlite3.connect(path)
+    conn.executescript(OLD_DDL)
+    for i in range(rows):
+        conn.execute(
+            "INSERT INTO bridge_deposits VALUES (?, '0xq', 'TRBBridge', ?, 7, ?, 'bad', 5, 9, 3, 'err', ?, '10', '42', 1)",
+            (f"0xold{i}", CONTRACT, '{"amount": 1}' if i == 0 else None, "tellor1r" if i == 0 else None),
+        )
+    conn.commit()
+    conn.close()
+
+
+class TestRowIdentity:
+    def test_two_reports_in_one_tx_are_both_journaled(self, ledger):
+        """tx_hash alone used to drop the second report of a tx."""
+        for reporter in ("tellor1a", "tellor1b"):
+            assert ledger.upsert_report(
+                tx_hash="0xsame", query_id="0xq", query_type="TRBBridge", deposit_id=7, reported_value=REPORTED,
+                status=STATUS_UNVERIFIED, report_ts=1.0, reporter=reporter,
+            )  # fmt: skip
+        assert ledger.conn.execute("SELECT COUNT(*) FROM bridge_deposits").fetchone()[0] == 2
+        assert ledger.find("0xsame", "0xq", "tellor1b", REPORTED)["reporter"] == "tellor1b"
+        assert ledger.find("0xsame", "0xq", "tellor1c", REPORTED) is None
+
+    def test_absent_key_parts_are_stored_empty_so_replays_stay_unique(self, ledger):
+        for _ in range(2):
+            ledger.upsert_report("0xt", "0xq", "TRBBridge", None, None, STATUS_UNVERIFIED, 1.0, reporter=None)
+        row = ledger.get("0xt")
+        assert (row["reporter"], row["reported_json"]) == ("", "")
+        assert ledger.conn.execute("SELECT COUNT(*) FROM bridge_deposits").fetchone()[0] == 1
+
+
+class TestRowIdMigration:
+    def test_old_schema_rows_survive_with_all_columns(self, tmp_path):
+        path = str(tmp_path / "old.db")
+        make_old_db(path)
+        led = BridgeLedger(path)
+        rows = led.conn.execute("SELECT * FROM bridge_deposits ORDER BY id").fetchall()
+        assert [r["tx_hash"] for r in rows] == ["0xold0", "0xold1"]
+        assert [r["id"] for r in rows] == [1, 2]
+        first, second = dict(rows[0]), dict(rows[1])
+        assert (first["state_ts"], first["report_ts"], first["retries"], first["last_error"]) == (5.0, 9.0, 3, "err")
+        assert (first["power"], first["meta_id"], first["escalated"], first["status"]) == ("10", "42", 1, "bad")
+        assert first["reported_json"] == '{"amount": 1}' and first["reporter"] == "tellor1r"
+        assert (second["reported_json"], second["reporter"]) == ("", "")  # NULL became ''
+        assert first["dispute_status"] is None and first["dispute_attempts"] == 0  # migrated bad: never queued
+        led.close()
+
+    def test_migration_is_idempotent_on_reopen(self, tmp_path):
+        path = str(tmp_path / "old.db")
+        make_old_db(path)
+        BridgeLedger(path).close()
+        led = BridgeLedger(path)
+        assert [r["id"] for r in led.conn.execute("SELECT id FROM bridge_deposits ORDER BY id")] == [1, 2]
+        led.close()
+
+    def test_failed_rebuild_rolls_back_and_leaves_the_old_table(self, tmp_path):
+        """Interrupted/failed migration: old rows stay put in the old schema; a stray temp table is harmless."""
+        path = str(tmp_path / "broken.db")
+        conn = sqlite3.connect(path)
+        # no query_type column: the copy into the new table violates NOT NULL and aborts the transaction
+        conn.executescript(
+            """
+            CREATE TABLE bridge_deposits (tx_hash TEXT PRIMARY KEY, query_id TEXT NOT NULL, status TEXT NOT NULL,
+                state_ts REAL NOT NULL, report_ts REAL NOT NULL);
+            INSERT INTO bridge_deposits VALUES ('0xk', '0xq', 'good', 1, 1);
+            CREATE TABLE bridge_deposits_new (junk INTEGER);
+            """
+        )
+        conn.commit()
+        conn.close()
+        with pytest.raises(sqlite3.IntegrityError):
+            BridgeLedger(path)
+        conn = sqlite3.connect(path)
+        assert [r[0] for r in conn.execute("SELECT tx_hash FROM bridge_deposits")] == ["0xk"]
+        assert "id" not in [r[1] for r in conn.execute("PRAGMA table_info(bridge_deposits)")]
+        conn.close()
+
+
+class TestDisputeColumns:
+    def test_set_bad_writes_verdict_and_pending_in_one_update(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.set_bad(row_id, "why", now=123.0, dispute_pending=True)
+        row = ledger.get_by_id(row_id)
+        assert (row["status"], row["dispute_status"], row["verdict_ts"]) == (STATUS_BAD, "pending", 123.0)
+
+    def test_outcomes_and_alert_once(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.record_dispute_failed(row_id)
+        assert ledger.get_by_id(row_id)["dispute_attempts"] == 1
+        ledger.record_dispute_submitted(row_id, "ABC")
+        row = ledger.get_by_id(row_id)
+        assert (row["dispute_status"], row["dispute_tx"]) == ("submitted", "ABC")
+        assert ledger.claim_dispute_alert(row_id) is True
+        assert ledger.claim_dispute_alert(row_id) is False
 
 
 class TestStatusMigration:

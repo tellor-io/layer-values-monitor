@@ -6,6 +6,7 @@ import logging
 import subprocess
 from typing import Any
 
+from layer_values_monitor.bridge_ledger import get_bridge_ledger
 from layer_values_monitor.custom_types import DisputeCategory, Metrics, Msg
 from layer_values_monitor.logger import console_logger, logger
 from layer_values_monitor.utils import remove_0x_prefix
@@ -286,6 +287,24 @@ def is_disputable(
     return None, None, None
 
 
+def record_dispute_outcome(dispute: Msg, tx_hash: str | None, logger: logging.Logger) -> None:
+    """Write a bridge dispute's submission result back to its ledger row, if it has one.
+
+    'submitted' means the broadcast was accepted (CheckTx code 0), not that the dispute is proven
+    final on chain. A ledger error is logged only: it must never stop the dispute processor.
+    """
+    if dispute.ledger_id is None:
+        return
+    try:
+        ledger = get_bridge_ledger()
+        if tx_hash:
+            ledger.record_dispute_submitted(dispute.ledger_id, tx_hash)
+        else:
+            ledger.record_dispute_failed(dispute.ledger_id)
+    except Exception as e:
+        logger.error(f"❌ Could not record dispute outcome for ledger row {dispute.ledger_id}: {e}")
+
+
 async def process_disputes(
     disputes_q: asyncio.Queue,
     binary_path: str,
@@ -304,7 +323,8 @@ async def process_disputes(
     if not validate_keyring_config(binary_path, key_name, kb, kdir):
         console_logger.error("❌ Keyring validation failed - disputes disabled")
         logger.error("❌ Keyring validation failed. Auto-disputing will not work.")
-        # Keep the processor running but just log when disputes come in
+        # Keep the processor running but just log when disputes come in. Bridge rows are
+        # deliberately left 'pending' here: fixing the key and restarting re-queues them.
         while True:
             try:
                 dispute: Msg = await disputes_q.get()
@@ -359,6 +379,7 @@ async def process_disputes(
                 fee=dispute.fee,
                 payfrom_bond=str(payfrom_bond),
             )
+            record_dispute_outcome(dispute, result, logger)
             if result:
                 logger.info(f"✅ Dispute transaction successful: {result}")
                 # Send Discord alert for successful dispute

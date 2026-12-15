@@ -448,3 +448,17 @@ async def test_confirm_read_starts_at_a_different_provider():
 
     assert verdict == "bad"
     assert attempts == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_rpc_error_logs_do_not_contain_the_api_key():
+    """HTTP errors such as a 429 quote the full provider URL."""
+    url = "https://mainnet.infura.io/v3/SECRETKEY"
+    w3, _ = make_w3(RuntimeError(f"429 Client Error: Too Many Requests for url: {url}"))
+    w3.provider.endpoint_uri = url
+    logger = MagicMock()
+    _, kind = await fetch_deposit(lambda attempt: w3, CONTRACT, 7, sleep=instant_sleep, logger=logger)
+
+    assert kind == "rpc_error"
+    assert "429" in str(logger.mock_calls)
+    assert "SECRETKEY" not in str(logger.mock_calls)

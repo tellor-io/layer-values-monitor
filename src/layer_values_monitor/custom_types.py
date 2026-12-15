@@ -34,6 +34,7 @@ class Msg:
     meta_id: str
     category: DisputeCategory
     fee: str
+    ledger_id: int | None = None  # bridge ledger row to update with the submission result
 
 
 @dataclass

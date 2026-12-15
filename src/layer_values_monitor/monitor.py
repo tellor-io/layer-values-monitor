@@ -1876,6 +1876,26 @@ async def send_unsupported_query_alert(
         logger.error(f"Failed to send unsupported query alert: {e}")
 
 
+def _alert_undecodable_bridge_report(r: NewReport, query_id: str, what: str, logger: logging.Logger) -> None:
+    """Tell the operator a bridge report could not be decoded, so it cannot be verified at all.
+
+    An alert failure is logged and swallowed: it must not stop the remaining reports in the loop.
+    """
+    try:
+        bridge_ledger_alert(
+            "🌉 **BRIDGE REPORT UNDECODABLE: NOT VERIFIED**",
+            {
+                "Tx Hash": r.tx_hash,
+                "Reporter": r.reporter,
+                "QueryId": query_id,
+                "Meta ID": r.meta_id,
+                "Detail": f"could not decode the {what}; this report is NOT being verified",
+            },
+        )
+    except Exception as e:
+        logger.error(f"Bridge undecodable-report alert failed for {r.tx_hash}: {e}")
+
+
 async def inspect_trbbridge_reports(
     reports: list[NewReport],
     disputes_q: asyncio.Queue,
@@ -1924,6 +1944,7 @@ async def inspect_trbbridge_reports(
         reported_details = decode_report_value(r.value)
         if reported_details is None:
             logger.error(f"Failed to decode reported value for TRBBridge query {query_id}")
+            _alert_undecodable_bridge_report(r, query_id, "reported value", logger)
             continue
 
         reported_eth_addr, reported_layer_addr, reported_amount, reported_tip = reported_details
@@ -1932,6 +1953,7 @@ async def inspect_trbbridge_reports(
         deposit_id = decode_query_data(r.query_data)
         if deposit_id is None:
             logger.error(f"Failed to decode deposit ID for TRBBridge query {query_id}")
+            _alert_undecodable_bridge_report(r, query_id, "query data", logger)
             continue
 
         reported_value = {
@@ -1943,7 +1965,7 @@ async def inspect_trbbridge_reports(
         report_ts = (int(r.timestamp) / 1000.0) if r.timestamp else time.time()
 
         # A catch-up replay of a finished row must not re-inspect or dispute.
-        existing = ledger.get(r.tx_hash)
+        existing = ledger.find(r.tx_hash, query_id, r.reporter, reported_value)
         if existing is not None and existing["status"] in (STATUS_GOOD, STATUS_BAD):
             continue
 
@@ -2008,7 +2030,7 @@ async def inspect_trbbridge_reports(
         status = STATUS_GOOD if verdict == "ok" else STATUS_BAD
         last_error = None if verdict == "ok" else "tier1_confirmed_bad"
         if existing is not None and existing["status"] == STATUS_UNVERIFIED:
-            ledger.set_status(r.tx_hash, status, error=last_error)
+            ledger.set_status(existing["id"], status, error=last_error)
         else:
             ledger.upsert_report(
                 tx_hash=r.tx_hash,

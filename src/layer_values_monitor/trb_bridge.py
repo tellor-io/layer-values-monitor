@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
-from layer_values_monitor.evm_connections import get_web3_connection, invalidate_web3_connection
+from layer_values_monitor.evm_connections import get_web3_connection, invalidate_web3_connection, scrub_rpc_error
 
 from telliot_core.apps.telliot_config import TelliotConfig
 from web3 import Web3
@@ -179,6 +179,12 @@ def _read_deposit_once(
     if w3 is None:
         return "error", "no RPC provider available"
 
+    endpoint = getattr(w3.provider, "endpoint_uri", None)
+
+    def describe(error: Exception) -> str:
+        # HTTP errors (e.g. 429) quote the full URL, which usually contains the provider's API key.
+        return scrub_rpc_error(error, endpoint) if isinstance(endpoint, str) else str(error)
+
     try:
         contract: Contract = w3.eth.contract(address=Web3.to_checksum_address(contract_address), abi=DEPOSITS_ABI)
         fn = contract.functions.deposits(deposit_id)
@@ -194,9 +200,9 @@ def _read_deposit_once(
             # Pin the read to that block's number so it cannot drift to a different head.
             return "ok", fn.call(block_identifier=cast("BlockIdentifier", block["number"]))
         except Exception as call_err:
-            return "error", f"deposits() call failed: {call_err}"
+            return "error", f"deposits() call failed: {describe(call_err)}"
     except Exception as e:
-        return "error", f"unexpected error: {e}"
+        return "error", f"unexpected error: {describe(e)}"
 
 
 async def fetch_deposit(

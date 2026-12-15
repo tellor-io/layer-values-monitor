@@ -91,7 +91,9 @@ FATAL (the monitor refuses to start — a wrong-chain endpoint could otherwise p
 trusted values). A startup RPC outage only warns; runtime retries still apply.
 
 ### TRB Bridge Verification Ledger (two-tier)
-Every bridge report is journaled to a SQLite ledger (`data/bridge_ledger.db` by default).
+Every bridge report is journaled to a SQLite ledger (`data/bridge_ledger.db` by default), one row per
+report (a tx can carry several, so a row is unique per tx hash, query id, reporter and reported value).
+Ledgers from older versions are migrated in place on open.
 Row statuses are exactly three — `good`, `bad`, `unverified` — and nothing is terminal but
 good/bad. Both tiers share one verdict helper (`get_bridge_verdict`). Tier 1 reads once
 and does not wait: a match is `good`; a zero-struct or a mismatch is left `unverified`
@@ -106,8 +108,19 @@ for the reconciler. Tier 2 keeps the confirm read — a zero-struct or a mismatc
   already `good` or `bad` is skipped.
 - **Tier 2** (reconciler task) runs a cycle at startup, then every `BRIDGE_RECONCILE_INTERVAL`
   seconds: it re-reads every `unverified` row **forever** with the confirm read (no retry cap,
-  no expiry — a late `bad` inside the 12h window disputes, one after the window alerts
-  "LATE VERDICT"). It escalates once per row ~10h in with an "RPCs DOWN — ABOUT TO BE UNDISPUTABLE" alert.
+  no expiry). A report can be disputed until it is 21 days old, so a `bad` verdict disputes up to
+  that point (minus a 1h submission margin) and only a verdict later than that alerts "LATE VERDICT".
+  12h after the report the deposit becomes *claimable*; a bad verdict past that point still disputes,
+  and its alert warns the deposit may already have been claimed. A row still unverified ~10h in
+  escalates once with a "STILL UNVERIFIED — DEPOSIT ABOUT TO BECOME CLAIMABLE" alert.
+- **Dispute lifecycle**: a bad verdict and `dispute_status='pending'` are written in one update before
+  the dispute is queued; the dispute processor then records `submitted` (broadcast accepted, not proven
+  final) with the tx hash, or `failed` (attempts + 1). The queue is in memory, so on the first reconciler
+  cycle after a restart rows left `pending` are re-queued, and `failed` rows are retried each cycle up to
+  3 attempts. Re-queues stop 12h after the verdict, far below the ~2 days after which a duplicate could
+  buy a paid new round, and re-check the current config (disputes enabled, type supported, not
+  deprecated). When they stop, one alert asks you to dispute by hand. If the keyring is invalid, rows stay
+  `pending`: fix the key and restart. Rows migrated as already `bad` are never queued.
 - **Confirm read**: it reads the provider's `finalized` block and accepts it only if that block is
   no older than the report (an honest report can only describe a deposit that already existed),
   so a lagging node cannot cause a dispute. On Ethereum a dispute therefore normally follows
