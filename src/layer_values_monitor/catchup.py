@@ -30,6 +30,7 @@ class HeightTracker:
         """Initialize both cursors at height 0."""
         self.last_height = 0
         self.last_observed_height = 0
+        self._gap_start = 0
         self.max_catchup_blocks = max_catchup_blocks
 
     def update(self, height: int) -> None:
@@ -42,15 +43,31 @@ class HeightTracker:
         if height > self.last_observed_height:
             self.last_observed_height = height
 
+    @property
+    def replay_cursor(self) -> int:
+        """Use the last heartbeat before the first report, unless an earlier gap is known."""
+        cursor = self.last_height or self.last_observed_height
+        return min(cursor, self._gap_start) if cursor and self._gap_start else cursor or self._gap_start
+
+    def remember_gap(self, height: int) -> None:
+        """Keep the earliest missed height eligible even when later live reports arrive."""
+        if height > 0 and (not self._gap_start or height < self._gap_start):
+            self._gap_start = height
+
+    def finish_replay(self, height: int) -> None:
+        """Release a remembered gap only after completing the catch-up pass."""
+        self.update(height)
+        self._gap_start = 0
+
     def get_missed_range(self, current_height: int) -> tuple[int, int] | None:
         """Get the heights to replay, limited to the newest max_catchup_blocks.
 
         The range includes the cursor height (the socket may have died partway through that block)
         and the tip. A cursor of 0 means nothing was ever received, so there is nothing to replay.
         """
-        if self.last_height <= 0 or current_height < self.last_height:
+        start_height = self.replay_cursor
+        if start_height <= 0 or current_height < start_height:
             return None
-        start_height = self.last_height
         end_height = current_height
         if end_height - start_height + 1 > self.max_catchup_blocks:
             start_height = end_height - self.max_catchup_blocks + 1
@@ -196,8 +213,13 @@ async def _fetch_with_retry(fetch: Callable[[], Awaitable[Any]], logger: logging
 
 async def process_missed_blocks(
     uri: str, start_height: int, end_height: int, raw_data_q: asyncio.Queue, logger: logging.Logger
-) -> None:
-    """Process missed blocks by extracting all new_report events first, then processing chronologically."""
+) -> bool:
+    """Process missed blocks by extracting all new_report events first, then processing chronologically.
+
+    Returns ``False`` when one or more heights could not be fetched or decoded.
+    Callers must retain their replay cursor in that case so a later reconnect can
+    retry the unchecked heights.
+    """
     logger.info(f"🔄 Processing missed blocks {start_height}-{end_height}")
 
     # Create a single session for all block queries
@@ -268,7 +290,7 @@ async def process_missed_blocks(
 
         if total_events == 0:
             logger.info("ℹ️ No new_report events found in missed blocks - nothing to process")
-            return
+            return not unchecked_heights
 
         # log events per block
         events_by_height = {}
@@ -306,3 +328,4 @@ async def process_missed_blocks(
                 await asyncio.sleep(0.1)
 
         logger.info(f"✅ Completed processing {total_events} new_report events from blocks {start_height}-{end_height}")
+        return not unchecked_heights

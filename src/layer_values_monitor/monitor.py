@@ -474,12 +474,11 @@ async def _replay_missed_blocks(uri: str, q: asyncio.Queue, logger: logging.Logg
     Runs after the subscription is live and before the receive loop, so replayed frames reach the queue in
     height order and blocks produced since the disconnect cannot fall between replay and subscription.
     """
-    if height_tracker.last_height <= 0:
-        # No report seen yet: the last heartbeat marks how far an earlier connection got.
-        height_tracker.update(height_tracker.last_observed_height)
-    cursor = height_tracker.last_height
+    cursor = height_tracker.replay_cursor
     if cursor <= 0:
         return  # first-ever connection: nothing was missed
+    # Live frames may advance last_height after a failed probe or a partial replay.
+    height_tracker.remember_gap(cursor)
     try:
         current_height = None
         for attempt in range(1, CATCHUP_HEIGHT_PROBE_ATTEMPTS + 1):
@@ -518,8 +517,10 @@ async def _replay_missed_blocks(uri: str, q: asyncio.Queue, logger: logging.Logg
         else:
             logger.info(f"✅ Processing {total_missed} missed blocks ({start_height}-{end_height})")
 
-        await process_missed_blocks(uri, start_height, end_height, q, logger)
-        height_tracker.update(current_height)
+        complete = await process_missed_blocks(uri, start_height, end_height, q, logger)
+        if complete is False:  # the catch-up pass already alerted about unchecked heights
+            return
+        height_tracker.finish_replay(current_height)
         logger.info("✅ Catch-up processing completed successfully")
     except Exception as e:
         logger.error(f"Failed to process missed blocks (cursor {cursor}): {e}")
@@ -558,7 +559,19 @@ async def listen_to_websocket_events(
                 ping_timeout=WS_PING_TIMEOUT_SECONDS,
                 max_size=WS_MAX_MESSAGE_BYTES,
             ) as websocket:
-                await _subscribe_to_queries(websocket, queries, q, logger)
+                # An event can double as the subscription acknowledgement. Keep those
+                # frames away from the concurrent report consumer until replay finishes.
+                early_frames = asyncio.Queue()
+                try:
+                    await _subscribe_to_queries(websocket, queries, early_frames, logger)
+                except Exception:
+                    # Preserve received events if the socket closes mid-handshake, while
+                    # keeping the original gap eligible for the next connection.
+                    if not early_frames.empty():
+                        height_tracker.remember_gap(height_tracker.replay_cursor)
+                        while not early_frames.empty():
+                            await q.put(early_frames.get_nowait())
+                    raise
 
                 # Only report success after every subscription is confirmed.
                 retry_count = 0
@@ -604,6 +617,7 @@ async def listen_to_websocket_events(
                             ):
                                 block_events = await query_block_events(uri, check_height, logger)
                                 if _block_has_new_report(block_events):
+                                    height_tracker.remember_gap(check_height)
                                     logger.warning(
                                         f"⚠️ Block {check_height} has a new_report the attribute subscription "
                                         f"missed (observed {observed}, catch-up cursor {height_tracker.last_height}); "
@@ -630,8 +644,10 @@ async def listen_to_websocket_events(
                 watchdog = asyncio.create_task(_stall_watchdog()) if WS_STALL_TIMEOUT_SECONDS > 0 else None
                 try:
                     while True:
-                        response = await websocket.recv()
-                        parsed_response = json.loads(response)
+                        if early_frames.empty():
+                            parsed_response = json.loads(await websocket.recv())
+                        else:
+                            parsed_response = early_frames.get_nowait()
                         last_message_time = time.monotonic()
 
                         result = parsed_response.get("result") or {}

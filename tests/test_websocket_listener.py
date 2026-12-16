@@ -3,6 +3,7 @@ import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from layer_values_monitor import monitor as monitor_module
 from layer_values_monitor.catchup import HeightTracker
 from layer_values_monitor.monitor import (
     WS_MAX_MESSAGE_BYTES,
@@ -16,6 +17,7 @@ from layer_values_monitor.monitor import (
 
 import pytest
 import websockets
+from test_queue_handler import _report_event
 
 mock_logger = MagicMock(spec=logging.Logger)
 
@@ -183,6 +185,23 @@ async def test_subscription_errors_after_retry_limit(event_queue):
     assert logger.error.call_count == 3
 
 
+@pytest.mark.asyncio
+async def test_buffered_subscription_event_survives_failed_handshake(event_queue):
+    """An event received before a later subscription rejection is not discarded."""
+    websocket = AsyncMock()
+    event = _report_event(105, "qid", "1", "reporter", "hash105")
+    websocket.recv.side_effect = [
+        json.dumps({"id": 1, **event}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "error": {"message": "invalid query"}}),
+    ]
+    logger = MagicMock(spec=logging.Logger)
+
+    with pytest.raises(WebSocketSubscriptionError):
+        await _subscribe_to_queries(websocket, ["valid", "invalid"], event_queue, logger, max_attempts=1)
+
+    assert event_queue.get_nowait() == {"id": 1, **event}
+
+
 def _heartbeat_message(height: int) -> str:
     """Build a tm.event='NewBlock' heartbeat payload (CometBFT 0.38 shape: no block.height event)."""
     return json.dumps(
@@ -212,9 +231,7 @@ def _drain_then_hang(messages: list):
 
 
 @pytest.mark.asyncio
-async def test_newblock_heartbeat_updates_tracker_without_queueing(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_newblock_heartbeat_updates_tracker_without_queueing(mock_websockets_connect, mock_websocket, event_queue):
     """Heartbeats feed the height tracker but stay out of the raw queue."""
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
@@ -276,9 +293,7 @@ async def test_stall_watchdog_forces_reconnect_when_silent_chain_advances(
 
 
 @pytest.mark.asyncio
-async def test_stall_watchdog_holds_when_chain_height_not_advancing(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_stall_watchdog_holds_when_chain_height_not_advancing(mock_websockets_connect, mock_websocket, event_queue):
     """A halted chain (height not advancing) must not trigger reconnect churn."""
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
@@ -305,9 +320,7 @@ async def test_stall_watchdog_holds_when_chain_height_not_advancing(
 
 
 @pytest.mark.asyncio
-async def test_stall_watchdog_probe_failure_keeps_connection(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_stall_watchdog_probe_failure_keeps_connection(mock_websockets_connect, mock_websocket, event_queue):
     """An unreachable height probe is not proof of a wedge: the socket must stay open."""
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
@@ -338,9 +351,7 @@ def _block_with_new_report() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_partial_wedge_reconnects_when_gap_block_has_a_report(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_partial_wedge_reconnects_when_gap_block_has_a_report(mock_websockets_connect, mock_websocket, event_queue):
     """Heartbeats flowing with a new_report two blocks behind the tip means the attribute stream missed it."""
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
@@ -389,9 +400,7 @@ async def test_partial_wedge_reconnects_when_gap_block_has_a_report(
 
 
 @pytest.mark.asyncio
-async def test_partial_wedge_holds_when_gap_block_has_no_report(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_partial_wedge_holds_when_gap_block_has_no_report(mock_websockets_connect, mock_websocket, event_queue):
     """A quiet gap is not a missed subscription: heartbeats alone must not close the socket."""
     uri = "test-server.com"
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
@@ -427,9 +436,7 @@ async def test_partial_wedge_holds_when_gap_block_has_no_report(
 
 
 @pytest.mark.asyncio
-async def test_gap_check_ignores_blocks_from_before_the_subscription(
-    mock_websockets_connect, mock_websocket, event_queue
-):
+async def test_gap_check_ignores_blocks_from_before_the_subscription(mock_websockets_connect, mock_websocket, event_queue):
     """Right after connecting, a report in a pre-subscription block is not a missed one."""
     ack = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
     messages = [ack]
@@ -502,8 +509,8 @@ class _Connection:
         return False
 
 
-def _ack() -> str:
-    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+def _ack(query_id=1) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": query_id, "result": {}})
 
 
 def _make_ws(messages: list, events: list | None = None):
@@ -537,6 +544,124 @@ async def _stop(task):
 
 def _live_frame(height: int) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"events": {"tx.height": [str(height)]}}})
+
+
+async def _capture_replay_start(monkeypatch, sockets, tracker: HeightTracker) -> tuple[int, int]:
+    """Run the listener until its first catch-up replay and return that range."""
+    logger = MagicMock()
+    raw_queue = asyncio.Queue()
+    replay_range = asyncio.get_running_loop().create_future()
+
+    async def replay(uri, start, end, q, replay_logger):
+        replay_range.set_result((start, end))
+
+    contexts = [_Connection(socket) for socket in sockets]
+    monkeypatch.setattr(websockets, "connect", MagicMock(side_effect=contexts))
+    monkeypatch.setattr(monitor_module, "WS_STALL_TIMEOUT_SECONDS", 2.0)
+    monkeypatch.setattr(monitor_module, "get_current_height", AsyncMock(return_value=106))
+    monkeypatch.setattr(monitor_module, "send_catchup_alert", AsyncMock())
+    monkeypatch.setattr(monitor_module, "process_missed_blocks", replay)
+
+    listener = asyncio.create_task(listen_to_websocket_events("test.invalid", ["a", "b"], raw_queue, logger, tracker))
+    consumer = asyncio.create_task(monitor_module.raw_data_queue_handler(raw_queue, asyncio.Queue(), None, logger, tracker))
+    try:
+        return await asyncio.wait_for(replay_range, 6)
+    finally:
+        listener.cancel()
+        consumer.cancel()
+        await asyncio.gather(listener, consumer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_subscription_events_do_not_advance_replay_cursor(monkeypatch):
+    """An event used as a subscription acknowledgement is replayed after the cursor check."""
+    tracker = HeightTracker()
+    tracker.update(100)
+    event = _report_event(105, "qid", "1", "reporter", "hash105")
+    frames = iter([json.dumps({"id": 1, **event}), _ack(2)])
+
+    async def recv():
+        await asyncio.sleep(0.02)
+        return next(frames)
+
+    socket = AsyncMock()
+    socket.recv.side_effect = recv
+
+    assert await _capture_replay_start(monkeypatch, [socket], tracker) == (100, 106)
+
+
+@pytest.mark.asyncio
+async def test_connection_closed_during_subscription_preserves_early_event(monkeypatch, event_queue):
+    tracker = HeightTracker()
+    tracker.update(100)
+    early = _live_frame(105)
+    ws = AsyncMock()
+    ws.recv.side_effect = [early, websockets.ConnectionClosed(None, None)]
+    monkeypatch.setattr(websockets, "connect", MagicMock(return_value=_Connection(ws)))
+    task = asyncio.create_task(listen_to_websocket_events("h", ["a", "b"], event_queue, mock_logger, tracker))
+    try:
+        assert await asyncio.wait_for(event_queue.get(), 0.5) == json.loads(early)
+    finally:
+        await _stop(task)
+    tracker.update(105)
+    assert tracker.get_missed_range(106) == (100, 106)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_ack_is_observed_and_kept_out_of_report_queue(monkeypatch, event_queue):
+    tracker = HeightTracker()
+    ws = _make_ws([_heartbeat_message(103), _live_frame(104)])
+    monkeypatch.setattr(websockets, "connect", MagicMock(return_value=_Connection(ws)))
+    task = asyncio.create_task(listen_to_websocket_events("h", ["a"], event_queue, mock_logger, tracker))
+    try:
+        assert await asyncio.wait_for(event_queue.get(), 0.5) == json.loads(_live_frame(104))
+        assert tracker.last_observed_height == 103
+    finally:
+        await _stop(task)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_detected_report_is_replayed_when_no_report_was_seen(monkeypatch):
+    """Heartbeat-only progress must not make a watchdog-detected report ineligible for replay."""
+    tracker = HeightTracker()
+    closed = asyncio.Event()
+    socket = AsyncMock()
+    frames = iter([_ack(), _ack(2), _heartbeat_message(100), _heartbeat_message(105)])
+
+    async def recv():
+        frame = next(frames, None)
+        if frame:
+            return frame
+        await closed.wait()
+        raise websockets.ConnectionClosed(None, None)
+
+    async def events(uri, height, logger):
+        assert height == 103
+        return {"txs_results": [{"events": [{"type": "new_report"}]}]}
+
+    socket.recv.side_effect = recv
+    socket.close.side_effect = closed.set
+    reconnect = AsyncMock()
+    reconnect.recv.side_effect = [_ack(), _ack(2), asyncio.CancelledError()]
+
+    monkeypatch.setattr(monitor_module, "query_block_events", events)
+    start, end = await _capture_replay_start(monkeypatch, [socket, reconnect], tracker)
+    assert start <= 103 <= end
+
+
+@pytest.mark.asyncio
+async def test_incomplete_replay_keeps_cursor_for_a_later_retry():
+    """A partial catch-up must not mark unchecked heights as delivered."""
+    tracker = HeightTracker()
+    tracker.update(100)
+    with (
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=105)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", AsyncMock(return_value=False)),
+    ):
+        await _replay_missed_blocks("test.invalid", asyncio.Queue(), MagicMock(), tracker)
+    assert tracker.last_height == 100
+    tracker.update(106)  # later live traffic cannot erase the gap
+    assert tracker.get_missed_range(107) == (100, 107)
 
 
 @pytest.mark.asyncio

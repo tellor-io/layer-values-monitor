@@ -140,7 +140,7 @@ async def test_failed_height_is_retried_then_summarised_in_one_alert(monkeypatch
 
     monkeypatch.setattr(catchup, "query_block_events", fetch)
     logger = MagicMock(spec=logging.Logger)
-    await process_missed_blocks("test.invalid", 5, 9, asyncio.Queue(), logger)
+    assert not await process_missed_blocks("test.invalid", 5, 9, asyncio.Queue(), logger)
 
     assert calls.count(6) == catchup.FETCH_RETRY_ATTEMPTS and calls.count(5) == 1
     alert = fast_retries_and_no_discord
@@ -161,7 +161,7 @@ async def test_transient_fetch_failure_recovers_without_alert(monkeypatch, fast_
     monkeypatch.setattr(catchup, "query_block_events", flaky)
     monkeypatch.setattr(catchup, "query_block_txs", AsyncMock(return_value=[tx["tx"]]))
     q: asyncio.Queue = asyncio.Queue()
-    await process_missed_blocks("test.invalid", 7, 7, q, LOG)
+    assert await process_missed_blocks("test.invalid", 7, 7, q, LOG)
     assert q.qsize() == 1
     fast_retries_and_no_discord.assert_not_called()
 
@@ -177,7 +177,7 @@ async def test_alert_failure_does_not_break_catchup(monkeypatch, fast_retries_an
     monkeypatch.setattr(catchup, "query_block_events", fetch)
     monkeypatch.setattr(catchup, "query_block_txs", AsyncMock(return_value=[tx["tx"]]))
     q: asyncio.Queue = asyncio.Queue()
-    await process_missed_blocks("test.invalid", 1, 2, q, LOG)
+    assert not await process_missed_blocks("test.invalid", 1, 2, q, LOG)
     assert q.qsize() == 1, "Height 2 must still be replayed after the alert failed"
 
 
