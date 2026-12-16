@@ -1,8 +1,9 @@
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from layer_values_monitor.bridge_ledger import BridgeLedger
 from layer_values_monitor.catchup import HeightTracker
-from layer_values_monitor.monitor import BATCH_TIMEOUT_SECONDS, raw_data_queue_handler
+from layer_values_monitor.monitor import BATCH_TIMEOUT_SECONDS, new_reports_queue_handler, raw_data_queue_handler
 
 import pytest
 
@@ -671,9 +672,7 @@ async def test_idle_timeout_flushes_last_batch_without_next_event(mock_logger):
     new_reports_q = asyncio.Queue()
 
     with patch("layer_values_monitor.monitor.BATCH_TIMEOUT_SECONDS", 0.2):
-        handler = asyncio.create_task(
-            raw_data_queue_handler(raw_data_q, new_reports_q, None, mock_logger, HeightTracker())
-        )
+        handler = asyncio.create_task(raw_data_queue_handler(raw_data_q, new_reports_q, None, mock_logger, HeightTracker()))
         await raw_data_q.put(_report_event(100, "eth_usd", "0x1", "reporter1", "hash1"))
 
         batch = await asyncio.wait_for(new_reports_q.get(), timeout=5)
@@ -827,3 +826,247 @@ async def test_dedup_window_drops_only_old_keys(mock_logger):
     frames.append(_report_event(1, "q", "0x1", "rep", "h1"))  # far outside the window: treated as new
     reports = await _run_handler(frames, mock_logger, tracker)
     assert [r.tx_hash for r in reports].count("h1") == 2
+
+
+@pytest.fixture
+def progress(tmp_path, monkeypatch):
+    ledger = BridgeLedger(str(tmp_path / "ledger.db"))
+    monkeypatch.setattr("layer_values_monitor.catchup.get_bridge_ledger", lambda: ledger)
+    yield ledger
+    ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_during_first_batch_and_after_partial_block(progress, mock_logger):
+    tracker = HeightTracker(chain_id="local")
+    first = _report_event(20, "q", "1", "a", "tx")
+    other = _report_event(20, "q", "2", "b", "tx")
+    reports = await _run_handler([first], mock_logger, tracker)
+    tracker.observe(24)
+    crashed = HeightTracker(chain_id="local")
+    assert crashed.get_missed_range(24) == (20, 24)
+    assert not crashed.completed
+    tracker.inspected([reports[0].event_key])
+    resumed = HeightTracker(chain_id="local")
+    replayed = await _run_handler([first, other], mock_logger, resumed)
+    assert [r.reporter for r in replayed] == ["b"]
+    assert HeightTracker(chain_id="another").replay_cursor == 0
+
+
+@pytest.mark.asyncio
+async def test_second_crash_does_not_skip_a_height_still_being_replayed(progress, mock_logger):
+    tracker = HeightTracker(chain_id="local")
+    frames = [_report_event(h, "q", "1", "a", str(h)) for h in (20, 21, 22)]
+    reports = await _run_handler(frames, mock_logger, tracker)
+    tracker.inspected([reports[-1].event_key])
+    resumed = HeightTracker(chain_id="local")
+    (first,) = await _run_handler(frames[:1], mock_logger, resumed)
+    resumed.inspected([first.event_key])
+    # Another crash before the next replay frame even reaches the queue.
+    again = HeightTracker(chain_id="local")
+    assert again.replay_cursor <= 21
+    assert [r.height for r in await _run_handler(frames, mock_logger, again)] == [21]
+
+
+@pytest.mark.asyncio
+async def test_overdue_backlog_does_not_rewrite_progress_outside_the_replay_limit(progress, mock_logger):
+    tracker = HeightTracker(max_catchup_blocks=2, chain_id="local")
+    frames = [_report_event(h, "q", "1", "a", str(h)) for h in (10, 11, 12, 13)]
+    reports = await _run_handler(frames, mock_logger, tracker)
+    before = progress.conn.total_changes
+    tracker.inspected([reports[0].event_key])
+    assert progress.conn.total_changes == before
+    assert HeightTracker(chain_id="local").replay_cursor == 10
+    tracker.inspected([reports[-1].event_key])
+    before = progress.conn.total_changes
+    tracker.inspected([reports[1].event_key])
+    assert progress.conn.total_changes == before
+    resumed = HeightTracker(max_catchup_blocks=2, chain_id="local")
+    assert resumed.get_missed_range(13) == (12, 13)
+    assert [r.height for r in await _run_handler(frames[-2:], mock_logger, resumed)] == [12]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_height", [False, True])
+async def test_crash_during_parallel_queries_replays_only_the_unfinished_report(
+    progress, mock_logger, monkeypatch, later_height
+):
+    tracker = HeightTracker(chain_id="local")
+    frames = [_multi_report_event(398, ["fast", "slow"], ["1", "2"])]
+    if later_height:
+        frames.append(_report_event(399, "q2", "3", "later", "other"))
+    raw, batches = asyncio.Queue(), asyncio.Queue()
+    for frame in frames:
+        raw.put_nowait(frame)
+    raw.put_nowait(None)
+    await raw_data_queue_handler(raw, batches, None, mock_logger, tracker)
+    started = set()
+    running = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def inspect(group, *_):
+        reporter = group[0].reporter
+        started.add(reporter)
+        if len(started) == len(frames) + 1:
+            running.set()
+        if reporter == "slow":
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+        return True
+
+    monkeypatch.setattr("layer_values_monitor.monitor.inspect_reports", inspect)
+    worker = asyncio.create_task(new_reports_queue_handler(batches, asyncio.Queue(), MagicMock(), mock_logger, tracker))
+    try:
+        await asyncio.wait_for(running.wait(), 2)
+        # Reopen while the slow group is still blocked, before any shutdown cleanup can run.
+        resumed = HeightTracker(chain_id="local")
+        assert resumed.replay_cursor == 398
+        assert [r.reporter for r in await _run_handler(frames, mock_logger, resumed)] == ["slow"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    assert stopped.is_set(), "The unfinished inspection must not outlive its worker"
+    assert "slow" not in {key[4] for key in HeightTracker(chain_id="local").completed}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_in_second", [False, True])
+async def test_interrupted_reports_sharing_one_feed(progress, mock_logger, monkeypatch, raise_in_second):
+    tracker = HeightTracker(chain_id="local")
+    frame = _multi_report_event(42, ["first", "second"], ["01", "02"])
+    frame["result"]["events"].update({"new_report.query_type": ["EVMCall"] * 2, "new_report.query_id": ["q"] * 2})
+    raw, batches = asyncio.Queue(), asyncio.Queue()
+    raw.put_nowait(frame)
+    raw.put_nowait(None)
+    await raw_data_queue_handler(raw, batches, None, mock_logger, tracker)
+    second = asyncio.Event()
+
+    async def inspect(report, *args, **kwargs):
+        if report.reporter == "second":
+            second.set()
+            if raise_in_second:
+                raise RuntimeError("inspection failed")
+            await asyncio.Future()
+
+    watcher = MagicMock()
+    watcher.is_deprecated_query_type.return_value = False
+    query = MagicMock()
+    query.value_type.decode.return_value = (b"\x01", 10)
+    monkeypatch.setattr("layer_values_monitor.monitor.get_query", lambda _: query)
+    monkeypatch.setattr("layer_values_monitor.monitor.get_feed", AsyncMock())
+    fetch = AsyncMock(return_value=((b"\x01", 10), 10))
+    monkeypatch.setattr("layer_values_monitor.monitor.fetch_value_cached", fetch)
+    monkeypatch.setattr("layer_values_monitor.monitor.inspect", inspect)
+    worker = asyncio.create_task(new_reports_queue_handler(batches, asyncio.Queue(), watcher, mock_logger, tracker))
+    try:
+        await asyncio.wait_for(second.wait(), 2)
+        if raise_in_second:
+            await asyncio.wait_for(batches.join(), 2)
+        fetch.assert_awaited_once()
+        resumed = HeightTracker(chain_id="local")
+        assert [r.reporter for r in await _run_handler([frame], mock_logger, resumed)] == ["second"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["metrics", "spot_feed", "evm_value", "bridge_config", "unsupported"])
+async def test_restart_retries_unavailable_lookups_but_not_terminal_alerts(progress, mock_logger, monkeypatch, failure):
+    tracker = HeightTracker(chain_id="local")
+    frame = _report_event(20, "q", "01", "a", "tx")
+    kind = {"evm_value": "EVMCall", "bridge_config": "TRBBridgeV2"}.get(failure, "SpotPrice")
+    frame["result"]["events"]["new_report.query_type"] = [kind]
+    watcher = MagicMock()
+    watcher.is_supported_query_type.return_value = failure != "unsupported"
+    watcher.is_deprecated_query_type.return_value = False
+    if failure == "metrics":
+        watcher.get_metrics_for_query.return_value = None
+    monkeypatch.setattr("layer_values_monitor.monitor.resolve_contract_address", lambda *a, **kw: None)
+    monkeypatch.setattr("layer_values_monitor.monitor.get_query", MagicMock())
+    monkeypatch.setattr("telliot_feeds.queries.query_catalog.query_catalog.find", lambda **kw: [1])
+    monkeypatch.setattr(
+        "layer_values_monitor.monitor.get_feed", AsyncMock(return_value=None if failure == "spot_feed" else 1)
+    )
+    monkeypatch.setattr("layer_values_monitor.monitor.fetch_value_cached", AsyncMock(return_value=None))
+    alert = AsyncMock()
+    monkeypatch.setattr("layer_values_monitor.monitor.send_unsupported_query_alert", alert)
+    raw, batches = asyncio.Queue(), asyncio.Queue()
+    raw.put_nowait(frame)
+    raw.put_nowait(None)
+    await raw_data_queue_handler(raw, batches, None, mock_logger, tracker)
+    worker = asyncio.create_task(new_reports_queue_handler(batches, asyncio.Queue(), watcher, mock_logger, tracker))
+    try:
+        await asyncio.wait_for(batches.join(), 2)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    mock_logger.exception.assert_not_called()
+    replayed = await _run_handler([frame], mock_logger, HeightTracker(chain_id="local"))
+    if failure == "unsupported":
+        alert.assert_awaited_once()
+        assert not replayed
+    else:
+        assert [r.tx_hash for r in replayed] == ["tx"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_flushes_and_waits_for_parallel_inspections(progress, mock_logger, monkeypatch):
+    tracker = HeightTracker(chain_id="local")
+    raw, batches = asyncio.Queue(), asyncio.Queue()
+    slow = asyncio.Event()
+
+    async def inspect(group, *_):
+        if group[0].height == 10:
+            await slow.wait()
+        return True
+
+    monkeypatch.setattr("layer_values_monitor.monitor.inspect_reports", inspect)
+    for height in (10, 11):
+        raw.put_nowait(_report_event(height, "q", "1", "a", str(height)))
+    raw.put_nowait(None)
+    await raw_data_queue_handler(raw, batches, None, mock_logger, tracker)
+    worker = asyncio.create_task(new_reports_queue_handler(batches, asyncio.Queue(), MagicMock(), mock_logger, tracker))
+    try:
+        async with asyncio.timeout(1):
+            while not tracker.completed:
+                await asyncio.sleep(0)
+        during = HeightTracker(chain_id="local")
+        assert during.replay_cursor == 10
+        assert {key[0] for key in during.completed} == {11}
+        slow.set()
+        await asyncio.wait_for(batches.join(), 1)
+        assert HeightTracker(chain_id="local").replay_cursor == 11
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_restart_retries_failed_group_and_preserves_replay_gap(progress, mock_logger, monkeypatch):
+    tracker = HeightTracker(chain_id="local")
+    tracker.observe(21)
+    tracker.remember_gap(21)
+    raw, batches = asyncio.Queue(), asyncio.Queue()
+    frame = _multi_report_event(23, ["a", "b"], ["1", "2"])
+    raw.put_nowait(frame)
+    raw.put_nowait(None)
+    await raw_data_queue_handler(raw, batches, None, mock_logger, tracker)
+
+    async def inspect(group, *_):
+        if group[0].reporter == "a":
+            raise RuntimeError("failed inspection")
+        return True
+
+    monkeypatch.setattr("layer_values_monitor.monitor.inspect_reports", inspect)
+    worker = asyncio.create_task(new_reports_queue_handler(batches, asyncio.Queue(), MagicMock(), mock_logger, tracker))
+    try:
+        await asyncio.wait_for(batches.join(), 1)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    resumed = HeightTracker(chain_id="local")
+    assert resumed.get_missed_range(24) == (21, 24)
+    assert [r.reporter for r in await _run_handler([frame], mock_logger, resumed)] == ["a"]

@@ -51,9 +51,18 @@ These can be set in `.env` or passed as positional CLI arguments.
 
 ### Optional Runtime Settings
 - `MAX_TABLE_ROWS` - Max CSV rows before rotation (default: `100000`)
-- `MAX_CATCHUP_BLOCKS` - Max blocks to process on reconnect (default: `15`)
+- `MAX_CATCHUP_BLOCKS` - Max blocks to process on reconnect or restart (default: `15`)
 - `PAYFROM_BOND` - Pay from bond vs balance (default: `false`)
 - `LVM_ENABLE_FILE_LOGS` - Also write local `.log` files in the project folder when set to `true`, `1`, or `yes` (default: disabled)
+
+### Restart recovery
+On Linux and macOS, SIGINT and SIGTERM stop intake and drain queued work before exit.
+Keep the SQLite file at `BRIDGE_LEDGER_PATH` across restarts. LVM records each completed
+inspection per `CHAIN_ID`, including reports that finish while another query is still running.
+On restart it replays from the saved height and skips those completed reports. A crash
+before the SQLite commit can still repeat an in-flight action, such as a CSV append or alert.
+If the gap exceeds `MAX_CATCHUP_BLOCKS`, LVM alerts and checks only the newest blocks.
+Replayed prices are checked against trusted values available at replay time.
 
 ### EVM RPC Configuration
 **Simple (Infura):**

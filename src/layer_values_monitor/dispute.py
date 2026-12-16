@@ -359,7 +359,7 @@ async def process_disputes(
                 dispute: Msg = await disputes_q.get()
                 disputes_q.task_done()
                 if dispute is None:
-                    continue
+                    return
                 logger.warning(
                     f"⚠️ DISPUTE SKIPPED - {key_name} Keyring validation failed, "
                     f"no dispute will be sent for query {dispute.query_id[:16]}... "
@@ -386,7 +386,7 @@ async def process_disputes(
             dispute: Msg = await disputes_q.get()
             disputes_q.task_done()
             if dispute is None:
-                continue
+                return
             # Keep the submission delay ahead of the on-chain check.
             await asyncio.sleep(5)
             if not await _can_submit_bridge_dispute(dispute, binary_path, rpc, logger):

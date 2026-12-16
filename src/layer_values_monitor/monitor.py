@@ -6,7 +6,7 @@ import logging
 import os
 import random
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -37,6 +37,7 @@ from layer_values_monitor.custom_types import (
     PowerThresholds,
     Reporter,
     ReporterQueryResponse,
+    ReportKey,
 )
 from layer_values_monitor.discord import bridge_ledger_alert, deprecated_query_type_alert, generic_alert
 from layer_values_monitor.dispute import (
@@ -152,11 +153,6 @@ def _format_report_batch_summary(reports_collections: dict[str, list[NewReport]]
         summaries.append(f"{len(reports)} {_format_report_group_label(reports[0])}")
 
     return ", ".join(summaries)
-
-
-def _new_report_event_key(height: int, report: NewReport) -> tuple[int, str, str, str, str, str]:
-    """Return a stable key for suppressing duplicate websocket report events."""
-    return (height, report.tx_hash, report.meta_id, report.query_id, report.reporter, report.value)
 
 
 async def _subscribe_to_queries(
@@ -714,7 +710,10 @@ async def raw_data_queue_handler(
     """
     iterations = 0
     reports_collections: dict[str, list[NewReport]] = {}
-    seen_new_report_events: set[tuple[int, str, str, str, str, str]] = set()
+    seen: dict[int, set[ReportKey]] = defaultdict(set)
+    for key in height_tracker.completed:
+        seen[key[0]].add(key)
+    dedup_window = max(100, 2 * height_tracker.max_catchup_blocks)
     # current height being collected for - start as None to detect first height
     current_height = None
     last_batch_time = time.time()
@@ -727,7 +726,10 @@ async def raw_data_queue_handler(
         if reports_collections:
             batch_deadline = max(0.0, last_batch_time + BATCH_TIMEOUT_SECONDS - time.time())
         try:
-            raw_data: dict[str, Any] = await asyncio.wait_for(raw_data_q.get(), timeout=batch_deadline)
+            if raw_data_q.empty() or batch_deadline == 0:
+                raw_data = await asyncio.wait_for(raw_data_q.get(), timeout=batch_deadline)
+            else:
+                raw_data = raw_data_q.get_nowait()
         except TimeoutError:
             if reports_collections:
                 await _flush_new_report_batch(
@@ -742,6 +744,8 @@ async def raw_data_queue_handler(
             continue
         iterations += 1
         raw_data_q.task_done()
+        if raw_data is None:
+            break
 
         result: dict[str, Any] = raw_data.get("result")
 
@@ -805,6 +809,7 @@ async def raw_data_queue_handler(
                         timestamp=values[8],
                         meta_id=values[9],
                         tx_hash=tx_hash,
+                        height=height,
                     )
                     for values in zip(*fields, strict=True)
                 ]
@@ -816,8 +821,8 @@ async def raw_data_queue_handler(
                 # Process previous height's reports
                 if current_height is not None and height > current_height:
                     # Keep a window of recent keys: replayed heights can also arrive live, after newer ones.
-                    min_height = height - max(100, 2 * height_tracker.max_catchup_blocks)
-                    seen_new_report_events = {key for key in seen_new_report_events if key[0] >= min_height}
+                    while seen and (oldest := min(seen)) < height - dedup_window:
+                        del seen[oldest]
                     if len(reports_collections) > 0:
                         await _flush_new_report_batch(
                             reports_collections,
@@ -843,11 +848,12 @@ async def raw_data_queue_handler(
                     height_tracker.update(height)
                     last_batch_time = time.time()
 
-                report_event_key = _new_report_event_key(height, report)
-                if report_event_key in seen_new_report_events:
+                report_event_key = report.event_key
+                if report_event_key in seen[height]:
                     continue
 
-                seen_new_report_events.add(report_event_key)
+                seen[height].add(report_event_key)
+                height_tracker.queued(height)
                 logger.debug(f"Detected new_report event with query_id: {report.query_id[:16]}")
 
                 # add the current report to the collection (for current height only)
@@ -934,15 +940,18 @@ async def inspect_reports(
     disputes_q: asyncio.Queue,
     config_watcher: ConfigWatcher,
     logger: logging,
-) -> None:
+    height_tracker: HeightTracker | None = None,
+) -> bool:
     """Fetch value for a query id and check it against the list of reports' values and determine if any are disputable.
+
+    Return True only for a completed inspection or an intentional terminal alert.
 
     reports: list of new_reports for a query id
     disputes_q: the queue to add disputes to for dispute processing
     config_watcher: live config for query ids threshold settings
     """
     if len(reports) == 0:
-        return None
+        return True
     query_data = reports[0].query_data
     query_id = reports[0].query_id
     query_type = reports[0].query_type
@@ -968,7 +977,7 @@ async def inspect_reports(
             description=f"⚠️ **QUERY TYPE NOT IN LVM CONFIGS ({query_type.upper()})**",
             try_decode=False,
         )
-        return None
+        return True
 
     # Check if query type is deprecated (e.g., TRBBridge V1 after V2 upgrade)
     if config_watcher.is_deprecated_query_type(query_type):
@@ -981,28 +990,30 @@ async def inspect_reports(
                 reporter=report.reporter,
                 tx_hash=report.tx_hash,
             )
-        return None
+        return True
 
     # Get metrics configuration using new method
     metrics = config_watcher.get_metrics_for_query(query_id, query_type)
     if metrics is None:
         logger.error(f"Unable to get metrics for query {query_id[:16]}... of type {query_type}")
-        return None
+        return False
 
     # Branch based on query type - each type has its own inspection path
     logger.debug(f"Routing to {query_type} inspection path")
 
     if query_type.lower() == "spotprice":
         return await inspect_spotprice_path(
-            reports, disputes_q, config_watcher, query_id, query_data, query_type, metrics, logger
+            reports, disputes_q, config_watcher, query_id, query_data, query_type, metrics, logger, height_tracker
         )
     elif query_type.lower() == "evmcall":
-        return await inspect_evmcall_path(reports, disputes_q, query_id, query_data, metrics, logger)
+        return await inspect_evmcall_path(reports, disputes_q, query_id, query_data, metrics, logger, height_tracker)
     elif query_type.lower() in ("trbbridge", "trbbridgev2"):
-        return await inspect_trbbridge_path(reports, disputes_q, query_id, metrics, logger, query_type=query_type)
+        return await inspect_trbbridge_path(
+            reports, disputes_q, query_id, metrics, logger, query_type=query_type, height_tracker=height_tracker
+        )
     else:
         logger.error(f"❌ No inspection path defined for query type: {query_type}")
-        return None
+        return False
 
 
 # ====================================================================================
@@ -1019,7 +1030,8 @@ async def inspect_spotprice_path(
     query_type: str,
     metrics: Metrics,
     logger: logging,
-) -> None:
+    height_tracker: HeightTracker | None = None,
+) -> bool:
     """SpotPrice inspection path with 4 scenarios.
 
     1. In config AND in telliot → proceed normally
@@ -1066,7 +1078,7 @@ async def inspect_spotprice_path(
         await send_unsupported_query_alert(
             query_id, query_type, asset_pair, reports[0], logger, description=description, try_decode=True
         )
-        return None  # Skip inspection - no trusted value available
+        return True  # Foreign query handled by the unsupported-query alert.
 
     # Scenario 4: IN config but NOT in telliot → NEW ALERT (SKIP - can't get trusted value)
     elif has_specific_config and not in_telliot:
@@ -1082,7 +1094,7 @@ async def inspect_spotprice_path(
 
         logger.warning(f"Config-but-not-telliot alert:\n{alert_msg}")
         generic_alert(alert_msg, description="🆕 **QUERY IN CONFIG, BUT NOT TELLIOT**")
-        return None  # Can't get trusted value from telliot
+        return False  # Can't get trusted value from telliot
 
     # Scenario 2: NOT in config but IN telliot → Unconfigured query (PROCEED with global defaults)
     elif not has_specific_config and in_telliot:
@@ -1108,12 +1120,12 @@ async def inspect_spotprice_path(
     query = get_query(query_data)
     if query is None:
         logger.error("Unable to get query object")
-        return None
+        return False
 
     feed = await get_feed(query_id, query, logger)
     if feed is None:
         logger.error("Unable to get feed")
-        return None
+        return False
 
     # Check for staleness
     cache = get_price_cache()
@@ -1140,7 +1152,7 @@ async def inspect_spotprice_path(
 
     if result is None:
         logger.error("Unable to fetch trusted value")
-        return None
+        return False
     trusted_value, _ = result
 
     logger.debug(f"Trusted value fetched: {trusted_value}")
@@ -1164,9 +1176,11 @@ async def inspect_spotprice_path(
             query=query,
             trusted_value_fetcher=fetch_trusted_value,
         )
+        if height_tracker:
+            height_tracker.inspected([r.event_key])
 
     logger.debug(f"✅ SpotPrice inspection complete for {query_id[:16]}...")
-    return None
+    return True
 
 
 async def inspect_evmcall_path(
@@ -1176,7 +1190,8 @@ async def inspect_evmcall_path(
     query_data: str,
     metrics: Metrics,
     logger: logging,
-) -> None:
+    height_tracker: HeightTracker | None = None,
+) -> bool:
     """EVMCall inspection path using telliot trusted lookup."""
     logger.debug(f"EVMCall inspection - QueryID: {query_id[:16]}...")
     query_type = "evmcall"
@@ -1185,20 +1200,20 @@ async def inspect_evmcall_path(
     query = get_query(query_data)
     if query is None:
         logger.error("Unable to get query object for EVMCall")
-        return None
+        return False
 
     # Get feed
     feed = await get_feed(query_id, query, logger)
     if feed is None:
         logger.error("Unable to get feed for EVMCall")
-        return None
+        return False
 
     # Use cached fetch to reduce API calls
     logger.debug("Fetching trusted value from telliot feed (with cache)...")
     result = await fetch_value_cached(feed, query_id, logger, query_type=query_type)
     if result is None:
         logger.error("Unable to fetch trusted value from telliot")
-        return None
+        return False
     trusted_value_tuple, _ = result
 
     logger.debug(f"Trusted value fetched: {trusted_value_tuple}")
@@ -1207,7 +1222,7 @@ async def inspect_evmcall_path(
     # We only need to compare the bytes value, not the timestamp
     if not isinstance(trusted_value_tuple, tuple) or len(trusted_value_tuple) != 2:
         logger.error(f"Expected tuple (value, timestamp) from EVMCall feed, got: {type(trusted_value_tuple)}")
-        return None
+        return False
 
     trusted_value_bytes = trusted_value_tuple[0]
 
@@ -1228,6 +1243,7 @@ async def inspect_evmcall_path(
         return refreshed_value_tuple[0], refreshed_timestamp
 
     logger.debug(f"Inspecting {len(reports)} EVMCall report(s)...")
+    complete = True
     for r in reports:
         try:
             reported_value_tuple = query.value_type.decode(bytes.fromhex(r.value))
@@ -1236,6 +1252,7 @@ async def inspect_evmcall_path(
             # Extract just the bytes value for comparison
             if not isinstance(reported_value_tuple, tuple) or len(reported_value_tuple) != 2:
                 logger.error(f"Expected tuple (value, timestamp) from EVMCall report, got: {type(reported_value_tuple)}")
+                complete = False
                 continue
 
             reported_value_bytes = reported_value_tuple[0]
@@ -1261,12 +1278,14 @@ async def inspect_evmcall_path(
                 query=query,
                 trusted_value_fetcher=fetch_trusted_value,
             )
+            if height_tracker:
+                height_tracker.inspected([r.event_key])
         except Exception as e:
             logger.error(f"Failed to decode or inspect EVMCall report: {e}")
-            continue
+            complete = False
 
     logger.debug(f"✅ EVMCall inspection complete for {query_id[:16]}...")
-    return None
+    return complete
 
 
 async def inspect_trbbridge_path(
@@ -1276,14 +1295,17 @@ async def inspect_trbbridge_path(
     metrics: Metrics,
     logger: logging,
     query_type: str = "trbbridge",
-) -> None:
+    height_tracker: HeightTracker | None = None,
+) -> bool:
     """TRBBridge/TRBBridgeV2 inspection path."""
     label = query_type if query_type else "TRBBridge"
     logger.debug(f"{label} inspection - QueryID: {query_id[:16]}...")
     logger.debug(f"Inspecting {len(reports)} {label} report(s)...")
 
     env_var = "TRBBRIDGEV2_CONTRACT_ADDRESS" if query_type.lower() == "trbbridgev2" else "TRBBRIDGE_CONTRACT_ADDRESS"
-    return await inspect_trbbridge_reports(reports, disputes_q, query_id, metrics, logger, contract_address_env=env_var)
+    return await inspect_trbbridge_reports(
+        reports, disputes_q, query_id, metrics, logger, contract_address_env=env_var, height_tracker=height_tracker
+    )
 
 
 async def new_reports_queue_handler(
@@ -1291,48 +1313,64 @@ async def new_reports_queue_handler(
     disputes_q: asyncio.Queue,
     config_watcher: ConfigWatcher,
     logger: logging,
+    height_tracker: HeightTracker | None = None,
 ) -> None:
     """Handle new reports from the queue and process them."""
-    running_tasks = set()
-    task_cleanup_threshold = 1000  # Safety threshold for task cleanup
     reports_processed = 0
     cache_log_interval = 100  # Log cache stats every N reports
 
-    while True:
-        new_reports: dict = await new_reports_q.get()
+    def schedule_batch(batch: dict[str, list[NewReport]]) -> None:
+        remaining = len(batch)
+        if not remaining:
+            new_reports_q.task_done()
+            return
 
-        # Periodic cleanup of completed tasks to prevent memory growth
-        if len(running_tasks) > task_cleanup_threshold:
-            completed_tasks = {t for t in running_tasks if t.done()}
-            running_tasks -= completed_tasks
-            logger.warning(f"🧹 Cleaned up {len(completed_tasks)} completed tasks (active: {len(running_tasks)})")
+        async def inspect_group(group: list[NewReport]) -> None:
+            nonlocal remaining
+            try:
+                # Several reports may share a feed. Save each before the next can block.
+                member_tracker = height_tracker if len(group) > 1 else None
+                handled = await inspect_reports(group, disputes_q, config_watcher, logger, member_tracker)
+                if height_tracker and handled:
+                    # Also covers routes that handle a whole group, such as an unsupported query alert.
+                    height_tracker.inspected([r.event_key for r in group])
+            except Exception:
+                logger.exception("Report inspection failed")
+            finally:
+                remaining -= 1
+                if not remaining:
+                    new_reports_q.task_done()
 
-        # Periodic cache statistics logging
-        reports_processed += sum(len(reports) for reports in new_reports.values())
-        if reports_processed >= cache_log_interval:
-            cache_stats = await get_price_cache().get_stats()
-            logger.debug(
-                f"💾 Price cache stats: {cache_stats['hits']} hits, {cache_stats['misses']} misses, "
-                f"{cache_stats['hit_rate']} hit rate, {cache_stats['size']} entries cached"
-            )
-            reports_processed = 0
+        for group in batch.values():
+            # Start locally without changing the loop's task factory. A cache hit can
+            # finish inline. Track and drain only work that actually suspended.
+            task = asyncio.eager_task_factory(loop, inspect_group(group))
+            if not task.done():
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
 
-        for report in new_reports.values():
-            # Create a task for each query id
-            task = asyncio.create_task(inspect_reports(report, disputes_q, config_watcher, logger))
+    # Keep both queries and successive heights concurrent. join() waits for inspection.
+    loop = asyncio.get_running_loop()
+    tasks = set()
+    try:
+        while True:
+            new_reports: dict = await new_reports_q.get()
 
-            # Add task tracking and cleanup
-            running_tasks.add(task)
-            task.add_done_callback(running_tasks.discard)
+            # Periodic cache statistics logging
+            reports_processed += sum(len(reports) for reports in new_reports.values())
+            if reports_processed >= cache_log_interval:
+                cache_stats = await get_price_cache().get_stats()
+                logger.debug(
+                    f"💾 Price cache stats: {cache_stats['hits']} hits, {cache_stats['misses']} misses, "
+                    f"{cache_stats['hit_rate']} hit rate, {cache_stats['size']} entries cached"
+                )
+                reports_processed = 0
 
-            # Handle exceptions
-            def handle_task_exception(t: asyncio.Task) -> None:
-                if t.exception():
-                    logger.error(f"Task raised exception: {t.exception()}")
-
-            task.add_done_callback(handle_task_exception)
-
-        new_reports_q.task_done()
+            schedule_batch(new_reports)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def inspect_aggregate_report(
@@ -1989,7 +2027,8 @@ async def inspect_trbbridge_reports(
     metrics: Metrics,
     logger: logging,
     contract_address_env: str = "TRBBRIDGE_CONTRACT_ADDRESS",
-) -> None:
+    height_tracker: HeightTracker | None = None,
+) -> bool:
     """Inspect reports for TRBBridge/TRBBridgeV2 query type and check if they are disputable.
 
     For TRBBridge reports, we decode the deposit ID from queryData, fetch the deposit details
@@ -2010,14 +2049,14 @@ async def inspect_trbbridge_reports(
         logger.error(
             f"{contract_address_env} not set (and no built-in default for Layer chain '{os.getenv('CHAIN_ID', '')}')"
         )
-        return None
+        return False
 
     # Store the checksummed form so later contract reads use one canonical address.
     try:
         contract_address = Web3.to_checksum_address(raw_contract)
     except ValueError:
         logger.error(f"{contract_address_env} is not a valid ETH address: {raw_contract}")
-        return None
+        return False
 
     logger.info(f"TRBBridge contract address: {contract_address}")
     logger.info(f"chain ID: {chain_id}")
@@ -2025,13 +2064,13 @@ async def inspect_trbbridge_reports(
     ledger = get_bridge_ledger()
     provider_builder = make_provider_builder(chain_id, logger=logger)
 
-    for r in reports:
+    async def inspect_deposit(r: NewReport) -> None:
         # Decode the reported value
         reported_details = decode_report_value(r.value)
         if reported_details is None:
             logger.error(f"Failed to decode reported value for TRBBridge query {query_id}")
             _alert_undecodable_bridge_report(r, query_id, "reported value", logger)
-            continue
+            return
 
         reported_eth_addr, reported_layer_addr, reported_amount, reported_tip = reported_details
 
@@ -2040,7 +2079,7 @@ async def inspect_trbbridge_reports(
         if deposit_id is None:
             logger.error(f"Failed to decode deposit ID for TRBBridge query {query_id}")
             _alert_undecodable_bridge_report(r, query_id, "query data", logger)
-            continue
+            return
 
         reported_value = {
             "eth_address": reported_eth_addr,
@@ -2053,7 +2092,7 @@ async def inspect_trbbridge_reports(
         # A catch-up replay of a finished row must not re-inspect or dispute.
         existing = ledger.find(r.tx_hash, query_id, r.reporter, reported_value)
         if existing is not None and existing["status"] in (STATUS_GOOD, STATUS_BAD):
-            continue
+            return
 
         # Tier 1 does not wait on the confirm read. A match is good; a zero struct or a
         # mismatch is pending and the reconciler confirms it on the next cycle.
@@ -2090,7 +2129,7 @@ async def inspect_trbbridge_reports(
                         "Reason": "all RPC providers failed; reconciler will retry until a verdict",
                     },
                 )
-            continue
+            return
 
         if verdict == "pending":
             # Due on the next reconciler cycle, which runs the 60s confirm. No dispute
@@ -2111,7 +2150,7 @@ async def inspect_trbbridge_reports(
                 last_error="waiting for the confirm read",
                 state_ts=time.time() - interval,
             )
-            continue
+            return
 
         status = STATUS_GOOD if verdict == "ok" else STATUS_BAD
         last_error = None if verdict == "ok" else "tier1_confirmed_bad"
@@ -2151,7 +2190,12 @@ async def inspect_trbbridge_reports(
             query=None,
         )
 
-    return None
+    for r in reports:
+        await inspect_deposit(r)
+        if height_tracker:
+            height_tracker.inspected([r.event_key])
+
+    return True
 
 
 async def perform_dispute_verification(
