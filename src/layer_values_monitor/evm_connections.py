@@ -56,6 +56,17 @@ def scrub_rpc_error(error: object, url: str) -> str:
 _web3_cache: dict[int, Web3] = {}
 
 
+def _explicit_rpc_urls(chain_id: int) -> list[str]:
+    """Parse the chain-specific URL list or the process-wide fallback."""
+    value = os.getenv(f"EVM_RPC_URLS_{chain_id}") or os.getenv("EVM_RPC_URLS") or ""
+    return [url.strip() for url in value.split(",") if url.strip()]
+
+
+def get_rpc_provider_count(chain_id: int, custom_rpc_url: str | None = None) -> int:
+    """Count rotation targets. Custom URLs and single-provider fallbacks use one target."""
+    return 1 if custom_rpc_url else max(1, len(_explicit_rpc_urls(chain_id)))
+
+
 def get_web3_connection(
     chain_id: int,
     custom_rpc_url: str | None = None,
@@ -122,13 +133,9 @@ def get_web3_connection(
 
     # Check for explicit chain-specific config first; plain EVM_RPC_URLS is the fallback
     # because the Layer CHAIN_ID already determines the bridge chain (bridge_networks.py).
-    suffixed_value = os.getenv(f"EVM_RPC_URLS_{chain_id}")
-    urls_value = suffixed_value or os.getenv("EVM_RPC_URLS")
-    urls_key = f"EVM_RPC_URLS_{chain_id}" if suffixed_value else "EVM_RPC_URLS"
-
-    if urls_value:
-        # Parse comma-separated URLs
-        urls = [url.strip() for url in urls_value.split(",") if url.strip()]
+    urls = _explicit_rpc_urls(chain_id)
+    if urls:
+        urls_key = f"EVM_RPC_URLS_{chain_id}" if os.getenv(f"EVM_RPC_URLS_{chain_id}") else "EVM_RPC_URLS"
         for idx, url in enumerate(urls):
             label = "primary" if idx == 0 else f"backup{idx}"
             rpc_urls_to_try.append((url, label))
@@ -183,8 +190,7 @@ def get_web3_connection(
             # Do not cache it and do not return it; try the next URL.
             if actual_chain_id != chain_id:
                 logger.warning(
-                    f"Chain ID mismatch for {url_label} RPC: expected {chain_id}, got {actual_chain_id}. "
-                    "Trying next URL."
+                    f"Chain ID mismatch for {url_label} RPC: expected {chain_id}, got {actual_chain_id}. Trying next URL."
                 )
                 continue
 

@@ -8,7 +8,12 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
-from layer_values_monitor.evm_connections import get_web3_connection, invalidate_web3_connection, scrub_rpc_error
+from layer_values_monitor.evm_connections import (
+    get_rpc_provider_count,
+    get_web3_connection,
+    invalidate_web3_connection,
+    scrub_rpc_error,
+)
 
 from telliot_core.apps.telliot_config import TelliotConfig
 from web3 import Web3
@@ -339,7 +344,9 @@ async def get_bridge_verdict(
         confirm_delay_s = get_confirm_delay_s()
     entered = time.time()
 
-    deposit, kind = await fetch_deposit(provider_builder, contract_address, deposit_id, sanity=True, logger=logger)
+    deposit, kind = await fetch_deposit(
+        provider_builder, contract_address, deposit_id, sanity=True, sleep=sleep, logger=logger
+    )
 
     if kind != "ok" or deposit is None:
         if kind == "ok":  # unreachable today (fetch pairs "ok" with a tuple); belt for future changes
@@ -359,12 +366,17 @@ async def get_bridge_verdict(
     await sleep(confirm_delay_s)
     # An honest report can only describe a deposit that existed before it, so finalized state at or
     # after the report time settles it, even with one provider. No report_ts: use now (conservative).
+    # Start with a backup but allow a full rotation back to the primary. The fast
+    # first read retains its usual retry budget even with a long list of providers.
+    count = getattr(provider_builder, "rpc_provider_count", 1)
     deposit2, kind2 = await fetch_deposit(
         provider_builder,
         contract_address,
         deposit_id,
         finalized_after=entered if report_ts is None else report_ts,
         first_attempt=1,
+        max_attempts=max(3, count) if isinstance(count, int) else 3,
+        sleep=sleep,
         sanity=True,
         logger=logger,
     )
@@ -403,4 +415,5 @@ def make_provider_builder(chain_id: int, rpc_url: str | None = None, logger: Any
             return endpoint.web3
         return w3
 
+    provider_builder.rpc_provider_count = get_rpc_provider_count(chain_id, rpc_url)  # type: ignore[attr-defined]
     return provider_builder

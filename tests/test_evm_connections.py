@@ -119,6 +119,11 @@ class TestPlainEvmRpcUrls:
         assert w3 is not None
         assert w3.provider == "https://right-chain-specific.example"
 
+    def test_provider_count_matches_configured_endpoints(self, monkeypatch):
+        monkeypatch.setenv("EVM_RPC_URLS", "https://plain1.example, https://plain2.example, ,https://plain3.example")
+        assert ec.get_rpc_provider_count(1) == 3
+        assert ec.get_rpc_provider_count(1, custom_rpc_url="https://custom.example") == 1
+
 
 def test_providers_use_short_timeout_and_no_builtin_retries(url_list):
     """fetch_deposit retries and rotates, so a slow endpoint must fail fast (not block for minutes)."""
@@ -191,6 +196,7 @@ class TestRpcKeysStayOutOfLogs:
     def test_startup_probe_logs_have_no_key(self, monkeypatch, logs):
         from layer_values_monitor import bridge_networks
 
+        monkeypatch.setenv("TRBBRIDGE_CHAIN_ID", "1")
         monkeypatch.setenv("EVM_RPC_URLS_1", self.KEYED)
         EC_STATE["errors"][self.KEYED] = self.REQUESTS_TEXT
         bridge_networks.validate_bridge_rpc(logging.getLogger("probe"))
