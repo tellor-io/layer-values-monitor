@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -242,7 +243,7 @@ async def start() -> None:
 
     # Height tracker for missed block detection
     max_catchup_blocks = int(os.getenv("MAX_CATCHUP_BLOCKS", "15"))
-    height_tracker = HeightTracker(max_catchup_blocks=max_catchup_blocks)
+    height_tracker = HeightTracker(max_catchup_blocks=max_catchup_blocks, chain_id=chain_id)
 
     console_logger.info(f"✅ Catch-up: max {max_catchup_blocks} blocks")
 
@@ -251,31 +252,38 @@ async def start() -> None:
 
     initialize_row_counter()
 
-    # TODO: validate user options to check if they conflict
-    try:
-        # Build list of queries to subscribe to
-        # The NewBlock subscription is a per-block heartbeat: the stall watchdog
-        # in listen_to_websocket_events uses message silence plus chain height
-        # to detect a wedged event bus that never closes the socket.
-        queries = ["new_report.reporter_power > 0", "tm.event='NewBlock'"]
+    # Build list of queries to subscribe to
+    # The NewBlock subscription is a per-block heartbeat: the stall watchdog
+    # in listen_to_websocket_events uses message silence plus chain height
+    # to detect a wedged event bus that never closes the socket.
+    queries = ["new_report.reporter_power > 0", "tm.event='NewBlock'"]
 
-        # Add aggregate report query if Saga guard is enabled
-        if args.enable_saga_guard:
-            queries.append("aggregate_report.aggregate_power > 0")
+    # Add aggregate report query if Saga guard is enabled
+    if args.enable_saga_guard:
+        queries.append("aggregate_report.aggregate_power > 0")
 
-        console_logger.info(f"📡 WebSocket subscriptions: {len(queries)} ({', '.join(queries)})")
+    console_logger.info(f"📡 WebSocket subscriptions: {len(queries)} ({', '.join(queries)})")
 
-        # Build list of tasks to run concurrently
-        tasks = [
-            listen_to_websocket_events(uri, queries, raw_data_queue, logger, height_tracker),
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGINT, signal.SIGTERM) if os.name == "posix" else ()
+    for sig in signals:
+        loop.add_signal_handler(sig, stop.set)
+
+    async with asyncio.TaskGroup() as workers:
+        spawn = workers.create_task
+        listener = spawn(listen_to_websocket_events(uri, queries, raw_data_queue, logger, height_tracker))
+        raw = spawn(
             raw_data_queue_handler(
                 raw_data_queue,
                 new_reports_queue,
                 agg_reports_queue if args.enable_saga_guard else None,
                 logger,
                 height_tracker,
-            ),
-            new_reports_queue_handler(new_reports_queue, disputes_queue, config_watcher, logger),
+            )
+        )
+        reports = spawn(new_reports_queue_handler(new_reports_queue, disputes_queue, config_watcher, logger, height_tracker))
+        disputer = spawn(
             process_disputes(
                 disputes_q=disputes_queue,
                 binary_path=args.binary_path,
@@ -286,24 +294,40 @@ async def start() -> None:
                 chain_id=chain_id,
                 payfrom_bond=os.getenv("PAYFROM_BOND", "").lower() in ("true", "1", "yes"),
                 logger=logger,
-            ),
-            watch_config(config_watcher),
-            run_cache_refresh_loop(get_price_cache(), logger),
-            bridge_reconcile_loop(disputes_queue, config_watcher, logger),
-        ]
-
-        # Only add Saga-related tasks if enabled
+            )
+        )
+        watcher = spawn(watch_config(config_watcher))
+        refresh = spawn(run_cache_refresh_loop(get_price_cache(), logger))
+        reconciler = spawn(bridge_reconcile_loop(disputes_queue, config_watcher, logger))
+        background = [reports, watcher, refresh]
         if args.enable_saga_guard:
-            tasks.append(
-                agg_reports_queue_handler(
-                    agg_reports_queue, config_watcher, logger, saga_contract_manager, uri, power_thresholds
+            background.append(
+                spawn(
+                    agg_reports_queue_handler(
+                        agg_reports_queue, config_watcher, logger, saga_contract_manager, uri, power_thresholds
+                    )
                 )
             )
 
-        await asyncio.gather(*tasks)
-    except asyncio.CancelledError:
-        console_logger.info("Shutting down running tasks")
-        raise
+        try:
+            await stop.wait()
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)  # A second signal can interrupt a slow drain.
+
+        # Stop producers first. The sentinels follow everything already accepted by each queue.
+        console_logger.info("Shutting down, draining pending reports")
+        listener.cancel()
+        reconciler.cancel()
+        await asyncio.gather(listener, reconciler, return_exceptions=True)
+        await raw_data_queue.put(None)
+        await raw
+        await new_reports_queue.join()
+        await agg_reports_queue.join()
+        await disputes_queue.put(None)
+        await disputer
+        for task in background:
+            task.cancel()
 
 
 if __name__ == "__main__":

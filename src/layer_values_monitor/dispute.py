@@ -6,7 +6,9 @@ import logging
 import subprocess
 from typing import Any
 
+from layer_values_monitor.bridge_ledger import get_bridge_ledger
 from layer_values_monitor.custom_types import DisputeCategory, Metrics, Msg
+from layer_values_monitor.dispute_lookup import find_existing_dispute
 from layer_values_monitor.logger import console_logger, logger
 from layer_values_monitor.utils import remove_0x_prefix
 
@@ -135,7 +137,7 @@ async def propose_msg(
     ]
 
     logger.debug(f"Executing dispute transaction command: {' '.join(cmd)}")
-    await asyncio.sleep(3)
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -162,6 +164,10 @@ async def propose_msg(
     except Exception as e:
         logger.error(f"failed to execute dispute msg: {e.__str__()}")
         return None
+    finally:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 def equality_dispute_category(metrics: Metrics) -> DisputeCategory | None:
@@ -286,6 +292,48 @@ def is_disputable(
     return None, None, None
 
 
+def record_dispute_outcome(dispute: Msg, tx_hash: str | None, logger: logging.Logger) -> None:
+    """Write a bridge dispute's submission result back to its ledger row, if it has one.
+
+    'submitted' means the broadcast was accepted (CheckTx code 0), not that the dispute is proven
+    final on chain. A ledger error is logged only: it must never stop the dispute processor.
+    """
+    if dispute.ledger_id is None:
+        return
+    try:
+        ledger = get_bridge_ledger()
+        if tx_hash:
+            ledger.record_dispute_submitted(dispute.ledger_id, tx_hash)
+        else:
+            ledger.record_dispute_failed(dispute.ledger_id)
+    except Exception as e:
+        logger.error(f"❌ Could not record dispute outcome for ledger row {dispute.ledger_id}: {e}")
+
+
+async def _can_submit_bridge_dispute(dispute: Msg, binary_path: str, rpc: str, logger: logging.Logger) -> bool:
+    """Check every bridge attempt, including retries after an ambiguous broadcast."""
+    if dispute.ledger_id is None:
+        return True
+    try:
+        existing = await find_existing_dispute(binary_path, rpc, dispute)
+        if existing is None:
+            return True
+        logger.warning(f"Skipping bridge submission for ledger row {dispute.ledger_id}: Layer dispute {existing} exists")
+        details = {
+            "Dispute ID": existing,
+            "Reporter": dispute.reporter,
+            "QueryId": dispute.query_id,
+            "Meta ID": dispute.meta_id,
+            "Category": dispute.category,
+            "Detail": "Dispute already exists on Layer. No new round was submitted. Review the existing dispute.",
+        }
+        get_bridge_ledger().record_existing_dispute(dispute.ledger_id, existing, ("🌉 **EXISTING BRIDGE DISPUTE**", details))
+    except Exception as e:
+        logger.error(f"Could not verify existing disputes for ledger row {dispute.ledger_id}. No transaction sent: {e}")
+        record_dispute_outcome(dispute, None, logger)
+    return False
+
+
 async def process_disputes(
     disputes_q: asyncio.Queue,
     binary_path: str,
@@ -304,13 +352,14 @@ async def process_disputes(
     if not validate_keyring_config(binary_path, key_name, kb, kdir):
         console_logger.error("❌ Keyring validation failed - disputes disabled")
         logger.error("❌ Keyring validation failed. Auto-disputing will not work.")
-        # Keep the processor running but just log when disputes come in
+        # Keep the processor running but just log when disputes come in. Bridge rows are
+        # deliberately left 'pending' here: fixing the key and restarting re-queues them.
         while True:
             try:
                 dispute: Msg = await disputes_q.get()
                 disputes_q.task_done()
                 if dispute is None:
-                    continue
+                    return
                 logger.warning(
                     f"⚠️ DISPUTE SKIPPED - {key_name} Keyring validation failed, "
                     f"no dispute will be sent for query {dispute.query_id[:16]}... "
@@ -337,8 +386,11 @@ async def process_disputes(
             dispute: Msg = await disputes_q.get()
             disputes_q.task_done()
             if dispute is None:
+                return
+            # Keep the submission delay ahead of the on-chain check.
+            await asyncio.sleep(5)
+            if not await _can_submit_bridge_dispute(dispute, binary_path, rpc, logger):
                 continue
-            await asyncio.sleep(2)
             logger.info(
                 f"sending a dispute msg to layer:\n \
                         Reporter: {dispute.reporter}\n \
@@ -359,6 +411,7 @@ async def process_disputes(
                 fee=dispute.fee,
                 payfrom_bond=str(payfrom_bond),
             )
+            record_dispute_outcome(dispute, result, logger)
             if result:
                 logger.info(f"✅ Dispute transaction successful: {result}")
                 # Send Discord alert for successful dispute

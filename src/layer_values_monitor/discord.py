@@ -9,6 +9,13 @@ from layer_values_monitor.logger import console_logger
 from discordwebhook import Discord
 
 
+def _check_http_success(response: object, bot_name: str) -> None:
+    """Only a successful HTTP response confirms delivery."""
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int) or not 200 <= status_code < 300:
+        raise RuntimeError(f"Discord webhook {bot_name} returned HTTP {status_code}")
+
+
 def generic_alert(msg: str, description: str = None) -> None:
     """Send a Discord message via webhook.
 
@@ -69,15 +76,18 @@ def send_discord_msg(msg: str, description: str = None) -> None:
     separator = "\n" + "─" * 50 + "\n"
     full_message = first_line + second_line + separator
 
-    get_alert_bot_1().post(content=full_message)
+    primary_response = get_alert_bot_1().post(content=full_message)
+    _check_http_success(primary_response, "primary")
     try:
-        get_alert_bot_2().post(content=full_message)
+        secondary_response = get_alert_bot_2().post(content=full_message)
+        _check_http_success(secondary_response, "secondary")
     except Exception as e:
         # Log to file only, not terminal
         file_logger.debug(f"Alert bot 2 not used: {e}")
         pass
     try:
-        get_alert_bot_3().post(content=full_message)
+        tertiary_response = get_alert_bot_3().post(content=full_message)
+        _check_http_success(tertiary_response, "tertiary")
     except Exception as e:
         # Log to file only, not terminal
         file_logger.debug(f"Alert bot 3 not used: {e}")
@@ -127,6 +137,7 @@ def bridge_ledger_alert(description: str, details: dict) -> None:
         details: field-name -> value pairs rendered as bold markdown lines
 
     """
+
     # Discord rejects messages over 2000 characters, and reported strings are reporter-controlled:
     # without a cap, an oversized value would suppress the alert about its own bad report.
     def clip(value: object) -> str:

@@ -21,7 +21,7 @@ import logging
 import os
 from typing import Any
 
-from layer_values_monitor.evm_connections import validate_rpc_connection
+from layer_values_monitor.evm_connections import redact_rpc_url, validate_rpc_connection
 
 BRIDGE_CONTRACT_ENVS = ("TRBBRIDGE_CONTRACT_ADDRESS", "TRBBRIDGEV2_CONTRACT_ADDRESS")
 
@@ -131,9 +131,11 @@ def validate_bridge_rpc(logger: Any = None) -> None:
     for url in urls:
         is_valid, error_msg, detected = validate_rpc_connection(url, f"TRB bridge RPC (chain {chain_id})", logger)
         if not is_valid:
-            logger.warning(f"🌉 Bridge RPC probe failed for {url} at startup: {error_msg} (continuing; runtime retries)")
+            logger.warning(
+                f"🌉 Bridge RPC probe failed for {redact_rpc_url(url)} at startup: {error_msg} (continuing; runtime retries)"
+            )
         elif detected != chain_id:
-            mismatches.append(f"{url} reports chain ID {detected}")
+            mismatches.append(f"{redact_rpc_url(url)} reports chain ID {detected}")
 
     if mismatches:
         raise ValueError(

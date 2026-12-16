@@ -18,6 +18,15 @@ import pytest
 LOG = logging.getLogger(__name__)
 
 
+@pytest.fixture(autouse=True)
+def fast_retries_and_no_discord(monkeypatch):
+    """No real sleeps between fetch retries and no Discord traffic; the alert mock is returned."""
+    monkeypatch.setattr(catchup, "FETCH_RETRY_DELAY_SECONDS", 0)
+    alert = MagicMock()
+    monkeypatch.setattr(catchup, "generic_alert", alert)
+    return alert
+
+
 @pytest.fixture
 def tx_frame():
     """Captured live Tx frame carrying one new_report."""
@@ -118,3 +127,65 @@ async def test_null_txs_results_and_attributes_are_tolerated(monkeypatch):
     frame = q.get_nowait()
     assert frame["result"]["events"]["tx.hash"] == [_sha(b"tx")]
     assert frame["result"]["events"]["tx.height"] == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_failed_height_is_retried_then_summarised_in_one_alert(monkeypatch, fast_retries_and_no_discord):
+    """Heights whose block_results never arrive are retried, then reported once with all of them."""
+    calls: list[int] = []
+
+    async def fetch(uri, height, logger, session=None):
+        calls.append(height)
+        return None if height in (6, 8) else {"txs_results": []}
+
+    monkeypatch.setattr(catchup, "query_block_events", fetch)
+    logger = MagicMock(spec=logging.Logger)
+    assert not await process_missed_blocks("test.invalid", 5, 9, asyncio.Queue(), logger)
+
+    assert calls.count(6) == catchup.FETCH_RETRY_ATTEMPTS and calls.count(5) == 1
+    alert = fast_retries_and_no_discord
+    alert.assert_called_once()
+    assert "6, 8" in alert.call_args.args[0]
+    logger.error.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_transient_fetch_failure_recovers_without_alert(monkeypatch, fast_retries_and_no_discord, tx_frame):
+    tx = tx_frame["data"]["value"]["TxResult"]
+    attempts = {"n": 0}
+
+    async def flaky(uri, height, logger, session=None):
+        attempts["n"] += 1
+        return None if attempts["n"] == 1 else {"txs_results": [tx["result"]]}
+
+    monkeypatch.setattr(catchup, "query_block_events", flaky)
+    monkeypatch.setattr(catchup, "query_block_txs", AsyncMock(return_value=[tx["tx"]]))
+    q: asyncio.Queue = asyncio.Queue()
+    assert await process_missed_blocks("test.invalid", 7, 7, q, LOG)
+    assert q.qsize() == 1
+    fast_retries_and_no_discord.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_alert_failure_does_not_break_catchup(monkeypatch, fast_retries_and_no_discord, tx_frame):
+    tx = tx_frame["data"]["value"]["TxResult"]
+    fast_retries_and_no_discord.side_effect = RuntimeError("discord down")
+
+    async def fetch(uri, height, logger, session=None):
+        return None if height == 1 else {"txs_results": [tx["result"]]}
+
+    monkeypatch.setattr(catchup, "query_block_events", fetch)
+    monkeypatch.setattr(catchup, "query_block_txs", AsyncMock(return_value=[tx["tx"]]))
+    q: asyncio.Queue = asyncio.Queue()
+    assert not await process_missed_blocks("test.invalid", 1, 2, q, LOG)
+    assert q.qsize() == 1, "Height 2 must still be replayed after the alert failed"
+
+
+def test_missed_range_includes_cursor_and_tip_and_respects_limit():
+    tracker = HeightTracker(max_catchup_blocks=5)
+    assert tracker.get_missed_range(10) is None, "First connection replays nothing"
+    tracker.update(10)
+    assert tracker.get_missed_range(10) == (10, 10)
+    assert tracker.get_missed_range(13) == (10, 13)
+    assert tracker.get_missed_range(30) == (26, 30)
+    assert tracker.get_missed_range(9) is None

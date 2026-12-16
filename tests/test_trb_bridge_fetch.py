@@ -4,7 +4,14 @@ import asyncio
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from layer_values_monitor.trb_bridge import ZERO_ADDRESS, fetch_deposit, get_bridge_verdict, is_zero_struct
+import layer_values_monitor.evm_connections as ec
+from layer_values_monitor.trb_bridge import (
+    ZERO_ADDRESS,
+    fetch_deposit,
+    get_bridge_verdict,
+    is_zero_struct,
+    make_provider_builder,
+)
 
 import pytest
 
@@ -34,9 +41,7 @@ async def test_fetch_retries_then_succeeds():
         slept.append(seconds)
 
     w3, fn = make_w3([Exception("connection reset"), (*REAL, 8015886)])
-    deposit, kind = await fetch_deposit(
-        lambda attempt: w3, CONTRACT, 9, max_attempts=3, sleep=spy_sleep, logger=MagicMock()
-    )
+    deposit, kind = await fetch_deposit(lambda attempt: w3, CONTRACT, 9, max_attempts=3, sleep=spy_sleep, logger=MagicMock())
     assert kind == "ok"
     assert deposit == REAL
     assert fn.call.call_count == 2
@@ -91,6 +96,41 @@ async def test_fetch_finalized_too_old_is_not_final_and_never_reads():
     )
     assert (deposit, kind) == (None, "not_final")
     fn.call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_finalized_rotation_reaches_primary_after_stale_and_unsupported_backups(monkeypatch):
+    """A finalized confirm read visits every configured endpoint, including the primary again."""
+    nodes = {}
+    for i in range(4):
+        w3, _ = make_finalized_w3((ZERO_ADDRESS, "", 0, 0, 0), finalized_ts=2000 if i == 0 else 500)
+        w3.eth.chain_id = 1
+        w3.eth.block_number = 999
+        nodes[f"https://node{i}.invalid"] = w3
+    # One backup is reachable and on the right chain, but does not support the finalized tag.
+    nodes["https://node2.invalid"].eth.get_block.side_effect = Exception("unknown block tag: finalized")
+
+    monkeypatch.setenv("EVM_RPC_URLS_1", ",".join(nodes))
+    monkeypatch.setattr(ec, "_web3_cache", {})
+    with patch.object(ec, "Web3") as web:
+        web.HTTPProvider.side_effect = lambda url, **kwargs: url
+        web.side_effect = nodes.get
+        verdict, trusted = await get_bridge_verdict(
+            make_provider_builder(1),
+            CONTRACT,
+            7,
+            {"amount": 5},
+            report_ts=1000,
+            confirm_delay_s=0,
+            sleep=instant_sleep,
+        )
+
+    assert verdict == "bad"
+    assert trusted["amount"] == 0
+    assert nodes["https://node0.invalid"].eth.get_block.call_count == 1
+    assert nodes["https://node1.invalid"].eth.get_block.call_count == 1
+    assert nodes["https://node2.invalid"].eth.get_block.call_count == 1
+    assert nodes["https://node3.invalid"].eth.get_block.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -448,3 +488,17 @@ async def test_confirm_read_starts_at_a_different_provider():
 
     assert verdict == "bad"
     assert attempts == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_rpc_error_logs_do_not_contain_the_api_key():
+    """HTTP errors such as a 429 quote the full provider URL."""
+    url = "https://mainnet.infura.io/v3/SECRETKEY"
+    w3, _ = make_w3(RuntimeError(f"429 Client Error: Too Many Requests for url: {url}"))
+    w3.provider.endpoint_uri = url
+    logger = MagicMock()
+    _, kind = await fetch_deposit(lambda attempt: w3, CONTRACT, 7, sleep=instant_sleep, logger=logger)
+
+    assert kind == "rpc_error"
+    assert "429" in str(logger.mock_calls)
+    assert "SECRETKEY" not in str(logger.mock_calls)

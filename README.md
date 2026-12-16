@@ -51,9 +51,18 @@ These can be set in `.env` or passed as positional CLI arguments.
 
 ### Optional Runtime Settings
 - `MAX_TABLE_ROWS` - Max CSV rows before rotation (default: `100000`)
-- `MAX_CATCHUP_BLOCKS` - Max blocks to process on reconnect (default: `15`)
+- `MAX_CATCHUP_BLOCKS` - Max blocks to process on reconnect or restart (default: `15`)
 - `PAYFROM_BOND` - Pay from bond vs balance (default: `false`)
 - `LVM_ENABLE_FILE_LOGS` - Also write local `.log` files in the project folder when set to `true`, `1`, or `yes` (default: disabled)
+
+### Restart recovery
+On Linux and macOS, SIGINT and SIGTERM stop intake and drain queued work before exit.
+Keep the SQLite file at `BRIDGE_LEDGER_PATH` across restarts. LVM records each completed
+inspection per `CHAIN_ID`, including reports that finish while another query is still running.
+On restart it replays from the saved height and skips those completed reports. A crash
+before the SQLite commit can still repeat an in-flight action, such as a CSV append or alert.
+If the gap exceeds `MAX_CATCHUP_BLOCKS`, LVM alerts and checks only the newest blocks.
+Replayed prices are checked against trusted values available at replay time.
 
 ### EVM RPC Configuration
 **Simple (Infura):**
@@ -91,7 +100,9 @@ FATAL (the monitor refuses to start — a wrong-chain endpoint could otherwise p
 trusted values). A startup RPC outage only warns; runtime retries still apply.
 
 ### TRB Bridge Verification Ledger (two-tier)
-Every bridge report is journaled to a SQLite ledger (`data/bridge_ledger.db` by default).
+Every bridge report is journaled to a SQLite ledger (`data/bridge_ledger.db` by default), one row per
+report (a tx can carry several, so a row is unique per tx hash, query id, reporter and reported value).
+Ledgers from older versions are migrated in place on open.
 Row statuses are exactly three — `good`, `bad`, `unverified` — and nothing is terminal but
 good/bad. Both tiers share one verdict helper (`get_bridge_verdict`). Tier 1 reads once
 and does not wait: a match is `good`; a zero-struct or a mismatch is left `unverified`
@@ -106,12 +117,34 @@ for the reconciler. Tier 2 keeps the confirm read — a zero-struct or a mismatc
   already `good` or `bad` is skipped.
 - **Tier 2** (reconciler task) runs a cycle at startup, then every `BRIDGE_RECONCILE_INTERVAL`
   seconds: it re-reads every `unverified` row **forever** with the confirm read (no retry cap,
-  no expiry — a late `bad` inside the 12h window disputes, one after the window alerts
-  "LATE VERDICT"). It escalates once per row ~10h in with an "RPCs DOWN — ABOUT TO BE UNDISPUTABLE" alert.
+  no expiry). Automatic submissions stop one hour before the 21-day dispute deadline.
+  During that last hour, the alert gives the manual deadline and the time remaining at the
+  check. Once the deadline passes, it says the window has closed.
+  12h after the report the deposit becomes *claimable*; a bad verdict past that point still disputes,
+  and its alert warns the deposit may already have been claimed. A row still unverified ~10h in
+  escalates once with a "STILL UNVERIFIED — DEPOSIT ABOUT TO BECOME CLAIMABLE" alert.
+- **Dispute lifecycle**. An eligible bad verdict and `dispute_status='pending'` are written together
+  before the dispute is queued. On every attempt the worker first runs `layerd query dispute disputes`
+  against the configured Layer RPC. It checks the reporter, query ID, meta ID and category across
+  all pages. A matching dispute is recorded as `existing` and stops the submission to avoid paying
+  for another round. An expired, unpaid dispute marked `FAILED` allows a fresh proposal.
+  An inconclusive lookup prevents broadcast and counts toward the same three-attempt limit as
+  a failed submission. An accepted broadcast is recorded as `submitted` with its transaction hash.
+  Final inclusion still needs to be confirmed on Layer.
+- **Recovery**. The reconciler restores inherited `pending` rows once at startup. It retries `failed`
+  rows on subsequent cycles, checking the current configuration each time. Retries stop 12 hours
+  after the verdict or at the automatic submission cutoff, whichever comes first. If the keyring is
+  invalid, rows stay `pending` until you fix the key and restart. Rows migrated as already `bad`
+  are never queued.
+- **Alert delivery**. SQLite stores bad-verdict, existing-dispute and manual-action alerts alongside
+  the state changes that trigger them. The reconciler retries undelivered alerts after an outage
+  or restart until the primary Discord webhook returns HTTP 2xx. The optional webhooks are
+  best effort. A crash between delivery and the SQLite acknowledgement can repeat an alert.
 - **Confirm read**: it reads the provider's `finalized` block and accepts it only if that block is
   no older than the report (an honest report can only describe a deposit that already existed),
   so a lagging node cannot cause a dispute. On Ethereum a dispute therefore normally follows
-  roughly 15 to 20 minutes after the report. If no provider has such a finalized block yet, or
+  roughly 15 to 20 minutes after the report. The confirm read can rotate through every configured
+  provider, including the primary after the backups. If no provider has such a finalized block yet, or
   none supports the `finalized` tag, the row stays `unverified` and is retried.
 - **Alert-only mode** (disputes disabled, deprecated query type, or no config): a confirmed `bad`
   report still sends a Discord alert (unless the type's `alert_threshold` is 0) with reporter, power, reported and

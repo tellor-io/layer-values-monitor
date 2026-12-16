@@ -1,5 +1,7 @@
 """Tests for RPC connection rotation, invalidation, and the secondary provider."""
 
+import logging
+
 import layer_values_monitor.evm_connections as ec
 
 import pytest
@@ -11,6 +13,8 @@ class FakeEth:
 
     @property
     def block_number(self):
+        if self._url in EC_STATE["errors"]:
+            raise ConnectionError(EC_STATE["errors"][self._url])
         if self._url in EC_STATE["fail"]:
             raise ConnectionError(f"{self._url} down")
         return 42
@@ -31,7 +35,7 @@ class FakeWeb3:
         return url
 
 
-EC_STATE = {"fail": set(), "chain_id": 1, "chain_by_url": {}, "provider_kwargs": []}
+EC_STATE = {"fail": set(), "chain_id": 1, "chain_by_url": {}, "provider_kwargs": [], "errors": {}}
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +44,7 @@ def fake_web3(monkeypatch):
     EC_STATE["chain_id"] = 1
     EC_STATE["chain_by_url"] = {}
     EC_STATE["provider_kwargs"] = []
+    EC_STATE["errors"] = {}
     monkeypatch.setattr(ec, "Web3", FakeWeb3)
     # A developer's .env leaks in via conftest's load_dotenv — URL resolution must be deterministic.
     for name in ("EVM_RPC_URLS", "EVM_RPC_URLS_1", "EVM_RPC_URLS_11155111", "INFURA_API_KEY"):
@@ -114,6 +119,11 @@ class TestPlainEvmRpcUrls:
         assert w3 is not None
         assert w3.provider == "https://right-chain-specific.example"
 
+    def test_provider_count_matches_configured_endpoints(self, monkeypatch):
+        monkeypatch.setenv("EVM_RPC_URLS", "https://plain1.example, https://plain2.example, ,https://plain3.example")
+        assert ec.get_rpc_provider_count(1) == 3
+        assert ec.get_rpc_provider_count(1, custom_rpc_url="https://custom.example") == 1
+
 
 def test_providers_use_short_timeout_and_no_builtin_retries(url_list):
     """fetch_deposit retries and rotates, so a slow endpoint must fail fast (not block for minutes)."""
@@ -122,3 +132,73 @@ def test_providers_use_short_timeout_and_no_builtin_retries(url_list):
     assert EC_STATE["provider_kwargs"]
     for kwargs in EC_STATE["provider_kwargs"]:
         assert kwargs == {"request_kwargs": {"timeout": 10}, "exception_retry_configuration": None}
+
+
+class _Collect(logging.Handler):
+    """The project loggers do not propagate, so caplog cannot see them."""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+    @property
+    def text(self):
+        return "\n".join(self.lines)
+
+
+@pytest.fixture
+def logs():
+    handler = _Collect()
+    loggers = [ec.logger, logging.getLogger("probe")]
+    for lg in loggers:
+        lg.addHandler(handler)
+        lg.setLevel(logging.DEBUG)
+    yield handler
+    for lg in loggers:
+        lg.removeHandler(handler)
+
+
+class TestRpcKeysStayOutOfLogs:
+    KEYED = "https://user:pw@node.example:8545/v3/SECRETKEY?apikey=SECRETQ"
+    # requests quotes the path apart from the host
+    REQUESTS_TEXT = (
+        "HTTPSConnectionPool(host='node.example', port=8545): Max retries exceeded with url: "
+        "/v3/SECRETKEY?apikey=SECRETQ (Caused by NewConnectionError)"
+    )
+
+    def test_redact_keeps_scheme_and_host_only(self):
+        assert ec.redact_rpc_url(self.KEYED) == "https://node.example"
+        assert ec.redact_rpc_url("not a url") == "<redacted rpc url>"
+
+    def test_rotation_failure_logs_have_no_key(self, monkeypatch, logs):
+        monkeypatch.setenv("EVM_RPC_URLS_1", self.KEYED)
+        EC_STATE["errors"][self.KEYED] = self.REQUESTS_TEXT
+        assert ec.get_web3_connection(1) is None
+        text = logs.text
+        assert "node.example" in text
+        for secret in ("SECRETKEY", "SECRETQ", "pw@"):
+            assert secret not in text
+
+    def test_custom_url_failure_logs_have_no_key(self, logs):
+        EC_STATE["errors"][self.KEYED] = f"403 Client Error: Forbidden for url: {self.KEYED}"
+        assert ec.get_web3_connection(1, custom_rpc_url=self.KEYED) is None
+        assert "SECRETKEY" not in logs.text and "SECRETQ" not in logs.text and "pw@" not in logs.text
+
+    def test_validate_rpc_connection_error_has_no_key(self):
+        EC_STATE["errors"][self.KEYED] = self.REQUESTS_TEXT
+        ok, error, _ = ec.validate_rpc_connection(self.KEYED, "bridge", None)
+        assert not ok and "node.example" in error
+        assert "SECRETKEY" not in error and "SECRETQ" not in error and "pw@" not in error
+
+    def test_startup_probe_logs_have_no_key(self, monkeypatch, logs):
+        from layer_values_monitor import bridge_networks
+
+        monkeypatch.setenv("TRBBRIDGE_CHAIN_ID", "1")
+        monkeypatch.setenv("EVM_RPC_URLS_1", self.KEYED)
+        EC_STATE["errors"][self.KEYED] = self.REQUESTS_TEXT
+        bridge_networks.validate_bridge_rpc(logging.getLogger("probe"))
+        assert "Bridge RPC probe failed" in logs.text
+        assert "SECRETKEY" not in logs.text and "SECRETQ" not in logs.text

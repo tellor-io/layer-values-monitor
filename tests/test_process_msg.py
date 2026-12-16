@@ -101,6 +101,21 @@ async def test_successful_execution(mock_create_subprocess):
 
 @pytest.mark.asyncio
 @mock.patch("layer_values_monitor.dispute.asyncio.create_subprocess_exec")
+async def test_timeout_stops_and_reaps_the_submission_before_retry(mock_create_subprocess):
+    proc = mock.MagicMock(returncode=None)
+    proc.communicate = mock.AsyncMock(side_effect=TimeoutError)
+    proc.wait = mock.AsyncMock()
+    mock_create_subprocess.return_value = proc
+    result = await propose_msg(
+        "layerd", "reporter", "query", "42", "warning", "10loya", "key", "chain", "rpc", "test", "dir", "True"
+    )
+    assert result is None
+    proc.kill.assert_called_once()
+    proc.wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@mock.patch("layer_values_monitor.dispute.asyncio.create_subprocess_exec")
 async def test_cli_error(mock_create_subprocess):
     # Mock execution with non-zero return code
     mock_process = mock.AsyncMock()

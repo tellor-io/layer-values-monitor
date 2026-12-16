@@ -5,9 +5,21 @@ import base64
 import hashlib
 import json
 import logging
+import sqlite3
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from layer_values_monitor.bridge_ledger import get_bridge_ledger
+from layer_values_monitor.custom_types import ReportKey
+from layer_values_monitor.discord import generic_alert
+
 import aiohttp
+
+# A block fetch can fail transiently (node busy, restarting); a skipped height is an unchecked report.
+FETCH_RETRY_ATTEMPTS = 3
+FETCH_RETRY_DELAY_SECONDS = 1.0
+logger = logging.getLogger(__name__)
 
 
 class HeightTracker:
@@ -19,35 +31,159 @@ class HeightTracker:
     by dragging the catch-up cursor forward.
     """
 
-    def __init__(self, max_catchup_blocks: int = 15) -> None:
-        """Initialize both cursors at height 0."""
+    def __init__(self, max_catchup_blocks: int = 15, chain_id: str | None = None) -> None:
+        """Resume at the inclusive inspection boundary when a chain is configured."""
         self.last_height = 0
         self.last_observed_height = 0
+        self._gap_start = 0
         self.max_catchup_blocks = max_catchup_blocks
+        self._pending: Counter[int] = Counter()
+        self._chain_id = chain_id
+        self._latest_inspected = 0
+        self._floor = 0
+        self._saved_height = 0
+        self._completed: dict[int, set[ReportKey]] = {}
+        if chain_id:
+            try:
+                db = get_bridge_ledger().conn
+                db.execute("CREATE TABLE IF NOT EXISTS report_progress (chain_id TEXT PRIMARY KEY, height INTEGER)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS report_inspections ("
+                    "chain_id TEXT, height INTEGER, tx_hash TEXT, meta_id TEXT, query_id TEXT, reporter TEXT, value TEXT, "
+                    "PRIMARY KEY (chain_id, height, tx_hash, meta_id, query_id, reporter, value)) WITHOUT ROWID"
+                )
+                row = db.execute("SELECT height FROM report_progress WHERE chain_id = ?", (chain_id,)).fetchone()
+                if row:
+                    self.last_height = self._saved_height = row["height"]
+                    # A later completion from another process does not prove the intervening
+                    # replay frames have reached this queue yet. Start at the saved boundary.
+                    self._latest_inspected = self.last_height
+                    for key in db.execute(
+                        "SELECT height, tx_hash, meta_id, query_id, reporter, value FROM report_inspections "
+                        "WHERE chain_id = ?",
+                        (chain_id,),
+                    ):
+                        self._completed.setdefault(key[0], set()).add(tuple(key))
+            except (OSError, sqlite3.Error):
+                logger.exception("Could not load report progress. Restart recovery is disabled")
+                self._chain_id = None
+
+    @property
+    def completed(self) -> set[ReportKey]:
+        """Return a snapshot to seed live/replay deduplication on startup."""
+        return set().union(*self._completed.values())
+
+    def _save(self, height: int, keys: list[ReportKey] | None = None) -> None:
+        # Commit the cursor and the new identities together. Never rewrite a whole
+        # block's identities for each newly completed report.
+        try:
+            db = get_bridge_ledger().conn
+            with db:
+                if height != self._saved_height:
+                    db.execute(
+                        "INSERT INTO report_progress (chain_id, height) VALUES (?, ?) "
+                        "ON CONFLICT(chain_id) DO UPDATE SET height=excluded.height",
+                        (self._chain_id, height),
+                    )
+                if keys:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO report_inspections VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ((self._chain_id, *key) for key in keys),
+                    )
+                if self._completed and min(self._completed) < self._floor:
+                    db.execute(
+                        "DELETE FROM report_inspections WHERE chain_id = ? AND height < ?", (self._chain_id, self._floor)
+                    )
+            self._saved_height = height
+            while self._completed and min(self._completed) < self._floor:
+                del self._completed[min(self._completed)]
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not save report progress at height %s", height)
+
+    def queued(self, height: int) -> None:
+        """Keep unfinished heights eligible without advancing the persisted cursor."""
+        if self._chain_id:
+            self._floor = max(self._floor, height - self.max_catchup_blocks + 1)
+            while self._pending and min(self._pending) < self._floor:
+                del self._pending[min(self._pending)]
+            if height >= self._floor:
+                self._pending[height] += 1
+
+    def inspected(self, keys: list[ReportKey]) -> None:
+        """Record completed work, including a partial block or query group."""
+        if not self._chain_id:
+            return
+        new = []
+        for key in keys:
+            height = key[0]
+            # A backlog still gets inspected in full. Only the tail is replayable.
+            if height < self._floor:
+                continue
+            done = self._completed.setdefault(height, set())
+            if key in done:
+                continue
+            done.add(key)
+            new.append(key)
+            self._pending[height] -= 1
+            if self._pending[height] <= 0:
+                del self._pending[height]
+            self._latest_inspected = max(self._latest_inspected, height)
+        if new:
+            latest = self._latest_inspected
+            cursor = min(latest, min(self._pending, default=latest), self._gap_start or latest)
+            self._save(cursor, new)
 
     def update(self, height: int) -> None:
         """Advance the catch-up cursor. Heartbeats do not call this."""
+        if self._chain_id and not self.last_height and not self.last_observed_height:
+            self._save(height)  # A crash before the first flush must replay this height.
         if height > self.last_height:
             self.last_height = height
 
     def observe(self, height: int) -> None:
         """Record a NewBlock heartbeat without moving the catch-up cursor."""
+        if self._chain_id and not self.last_height and not self.last_observed_height:
+            self._save(height)
         if height > self.last_observed_height:
             self.last_observed_height = height
 
+    @property
+    def replay_cursor(self) -> int:
+        """Use the last heartbeat before the first report, unless an earlier gap is known."""
+        cursor = self.last_height or self.last_observed_height
+        return min(cursor, self._gap_start) if cursor and self._gap_start else cursor or self._gap_start
+
+    def remember_gap(self, height: int) -> None:
+        """Keep the earliest missed height eligible even when later live reports arrive."""
+        if height > 0 and (not self._gap_start or height < self._gap_start):
+            self._gap_start = height
+
+    def finish_replay(self, height: int) -> None:
+        """Release a remembered gap only after completing the catch-up pass."""
+        self.update(height)
+        self._gap_start = 0
+
     def get_missed_range(self, current_height: int) -> tuple[int, int] | None:
-        """Get the range of missed blocks, if any, limited to max_catchup_blocks."""
-        if current_height > self.last_height + 1:
-            start_height = self.last_height + 1
-            end_height = current_height - 1
+        """Get the heights to replay, limited to the newest max_catchup_blocks.
 
-            # Limit catch-up to max_catchup_blocks
-            if end_height - start_height + 1 > self.max_catchup_blocks:
-                start_height = max(start_height, current_height - self.max_catchup_blocks)
-                return (start_height, end_height)
+        The range includes the cursor height (the socket may have died partway through that block)
+        and the tip. A cursor of 0 means nothing was ever received, so there is nothing to replay.
+        """
+        start_height = self.replay_cursor
+        if start_height <= 0 or current_height < start_height:
+            return None
+        end_height = current_height
+        if end_height - start_height + 1 > self.max_catchup_blocks:
+            start_height = end_height - self.max_catchup_blocks + 1
+        return (start_height, end_height)
 
-            return (start_height, end_height)
-        return None
+
+async def send_catchup_alert(msg: str, description: str, logger: logging.Logger) -> None:
+    """Send a Discord alert without blocking the loop; a failed alert must not break catch-up."""
+    try:
+        await asyncio.to_thread(generic_alert, msg, description=description)
+    except Exception as e:
+        logger.error(f"Failed to send catch-up alert: {e}")
 
 
 async def get_current_height(uri: str, session: aiohttp.ClientSession | None = None) -> int | None:
@@ -57,7 +193,7 @@ async def get_current_height(uri: str, session: aiohttp.ClientSession | None = N
 
     async def _query(sess: aiohttp.ClientSession) -> int | None:
         try:
-            async with sess.post(rpc_url, json=payload) as response:
+            async with sess.post(rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as response:
                 if response.status == 200:
                     data = await response.json()
                     return int(data["result"]["sync_info"]["latest_block_height"])
@@ -146,6 +282,11 @@ async def _query_height_rpc(
         if proc:
             proc.kill()
             await proc.wait()
+    except asyncio.CancelledError:
+        # Cancelled (e.g. the watchdog task): do not leave curl running.
+        if proc and proc.returncode is None:
+            proc.kill()
+        raise
     except Exception as e:
         logger.warning(f"curl fallback failed for height {height}: {e}")
 
@@ -162,19 +303,40 @@ def _tx_hash(txs: list[str] | None, tx_index: int) -> str | None:
         return None
 
 
+async def _fetch_with_retry(fetch: Callable[[], Awaitable[Any]], logger: logging.Logger, what: str) -> Any:
+    """Await fetch() until it returns a non-None result, retrying a few times with a short delay."""
+    for attempt in range(1, FETCH_RETRY_ATTEMPTS + 1):
+        result = await fetch()
+        if result is not None:
+            return result
+        if attempt < FETCH_RETRY_ATTEMPTS:
+            logger.warning(f"Fetching {what} failed (attempt {attempt}/{FETCH_RETRY_ATTEMPTS}), retrying")
+            await asyncio.sleep(FETCH_RETRY_DELAY_SECONDS)
+    return None
+
+
 async def process_missed_blocks(
     uri: str, start_height: int, end_height: int, raw_data_q: asyncio.Queue, logger: logging.Logger
-) -> None:
-    """Process missed blocks by extracting all new_report events first, then processing chronologically."""
+) -> bool:
+    """Process missed blocks by extracting all new_report events first, then processing chronologically.
+
+    Returns ``False`` when one or more heights could not be fetched or decoded.
+    Callers must retain their replay cursor in that case so a later reconnect can
+    retry the unchecked heights.
+    """
     logger.info(f"🔄 Processing missed blocks {start_height}-{end_height}")
 
     # Create a single session for all block queries
     async with aiohttp.ClientSession() as session:
         # Get all new_report events from missed blocks
         all_new_reports = []
+        unchecked_heights: list[int] = []
         for height in range(start_height, end_height + 1):
-            block_events = await query_block_events(uri, height, logger, session)
+            block_events = await _fetch_with_retry(
+                lambda h=height: query_block_events(uri, h, logger, session), logger, f"block_results {height}"
+            )
             if not block_events:
+                unchecked_heights.append(height)
                 continue
 
             # Collect first: the block is only fetched for heights that contain a new_report.
@@ -186,13 +348,20 @@ async def process_missed_blocks(
             if not height_reports:
                 continue
 
-            txs = await query_block_txs(uri, height, logger, session)
+            txs = await _fetch_with_retry(
+                lambda h=height: query_block_txs(uri, h, logger, session), logger, f"block {height}"
+            )
+            if txs is None:
+                unchecked_heights.append(height)
+                continue
 
             for tx_index, event in height_reports:
                 tx_hash = _tx_hash(txs, tx_index)
                 if tx_hash is None:
                     # tx.hash keys the bridge journal, so never invent one.
                     logger.warning(f"Skipping new_report at height {height}: no tx hash for tx index {tx_index}")
+                    if height not in unchecked_heights:
+                        unchecked_heights.append(height)
                     continue
 
                 # Same shape as a live Tx frame so raw_data_queue_handler reads it unchanged.
@@ -205,6 +374,15 @@ async def process_missed_blocks(
 
                 all_new_reports.append({"height": height, "tx_index": tx_index, "attributes": attributes, "event": event})
 
+        if unchecked_heights:
+            heights = ", ".join(str(h) for h in unchecked_heights)
+            logger.error(f"Catch-up could not check reports at heights: {heights}")
+            await send_catchup_alert(
+                f"Catch-up could not fetch or decode these blocks, so their reports were NOT checked: {heights}",
+                "⚠️ **CATCH-UP INCOMPLETE**",
+                logger,
+            )
+
         # Sort all events chronologically by height, then by tx_index within same block
         all_new_reports.sort(key=lambda x: (x["height"], x["tx_index"]))
 
@@ -216,7 +394,7 @@ async def process_missed_blocks(
 
         if total_events == 0:
             logger.info("ℹ️ No new_report events found in missed blocks - nothing to process")
-            return
+            return not unchecked_heights
 
         # log events per block
         events_by_height = {}
@@ -249,8 +427,9 @@ async def process_missed_blocks(
                 }
                 await raw_data_q.put(ws_format)
 
-            # small delay between batches
+            # Let consumers run without imposing a fixed 100 events/second ceiling.
             if i + BATCH_SIZE < total_events:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0)
 
         logger.info(f"✅ Completed processing {total_events} new_report events from blocks {start_height}-{end_height}")
+        return not unchecked_heights

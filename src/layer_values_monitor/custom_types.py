@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 DisputeCategory = Literal["warning", "minor", "major"]
+ReportKey = tuple[int, str, str, str, str, str]
 
 
 @dataclass
@@ -23,6 +24,12 @@ class NewReport:
     timestamp: str
     meta_id: str
     tx_hash: str
+    height: int = 0
+
+    @property
+    def event_key(self) -> ReportKey:
+        """Identify a report across live delivery and replay, including multi-report transactions."""
+        return (self.height, self.tx_hash, self.meta_id, self.query_id, self.reporter, self.value)
 
 
 @dataclass
@@ -34,6 +41,7 @@ class Msg:
     meta_id: str
     category: DisputeCategory
     fee: str
+    ledger_id: int | None = None  # bridge ledger row to update with the submission result
 
 
 @dataclass

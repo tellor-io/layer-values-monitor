@@ -6,6 +6,7 @@ with connection caching to avoid redundant RPC connections.
 
 import logging
 import os
+from urllib.parse import urlsplit
 
 from web3 import Web3
 
@@ -15,8 +16,55 @@ logger = logging.getLogger(__name__)
 # web3's built-in exception retries (which add minutes of blocking) are off.
 _PROVIDER_KWARGS: dict = {"request_kwargs": {"timeout": 10}, "exception_retry_configuration": None}
 
+
+def redact_rpc_url(url: str) -> str:
+    """Keep scheme and host of an RPC URL, dropping userinfo, path, query and fragment.
+
+    Providers put API keys in any of those, and URLs end up in logs and exception text.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        scheme, host = parts.scheme, parts.hostname
+    except ValueError:
+        scheme = host = None
+    if not scheme or not host:
+        return "<redacted rpc url>"
+    return f"{scheme}://{f'[{host}]' if ':' in host else host}"
+
+
+def scrub_rpc_error(error: object, url: str) -> str:
+    """Error text with the secret parts of `url` removed.
+
+    requests quotes the path on its own ("with url: /v3/KEY") apart from the host, so the full
+    URL, its userinfo and its path/query are each replaced.
+    """
+    text = str(error)
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return text.replace(url, "<redacted rpc url>")
+    text = text.replace(url.strip(), redact_rpc_url(url))
+    if "@" in parts.netloc:
+        text = text.replace(parts.netloc.rsplit("@", 1)[0] + "@", "")
+    tail = parts.path + (f"?{parts.query}" if parts.query else "")
+    if len(tail) > 1:
+        text = text.replace(tail, "/<redacted>")
+    return text
+
+
 # Global cache for Web3 connections - shared across all modules
 _web3_cache: dict[int, Web3] = {}
+
+
+def _explicit_rpc_urls(chain_id: int) -> list[str]:
+    """Parse the chain-specific URL list or the process-wide fallback."""
+    value = os.getenv(f"EVM_RPC_URLS_{chain_id}") or os.getenv("EVM_RPC_URLS") or ""
+    return [url.strip() for url in value.split(",") if url.strip()]
+
+
+def get_rpc_provider_count(chain_id: int, custom_rpc_url: str | None = None) -> int:
+    """Count rotation targets. Custom URLs and single-provider fallbacks use one target."""
+    return 1 if custom_rpc_url else max(1, len(_explicit_rpc_urls(chain_id)))
 
 
 def get_web3_connection(
@@ -67,7 +115,10 @@ def get_web3_connection(
             return w3
         except Exception as e:
             if required:
-                logger.error(f"Failed to connect to chain {chain_id} via custom URL {custom_rpc_url}: {e}")
+                logger.error(
+                    f"Failed to connect to chain {chain_id} via custom URL {redact_rpc_url(custom_rpc_url)}: "
+                    f"{scrub_rpc_error(e, custom_rpc_url)}"
+                )
             return None
 
     # Return cached connection if available (retry attempts skip the stale cache)
@@ -82,13 +133,9 @@ def get_web3_connection(
 
     # Check for explicit chain-specific config first; plain EVM_RPC_URLS is the fallback
     # because the Layer CHAIN_ID already determines the bridge chain (bridge_networks.py).
-    suffixed_value = os.getenv(f"EVM_RPC_URLS_{chain_id}")
-    urls_value = suffixed_value or os.getenv("EVM_RPC_URLS")
-    urls_key = f"EVM_RPC_URLS_{chain_id}" if suffixed_value else "EVM_RPC_URLS"
-
-    if urls_value:
-        # Parse comma-separated URLs
-        urls = [url.strip() for url in urls_value.split(",") if url.strip()]
+    urls = _explicit_rpc_urls(chain_id)
+    if urls:
+        urls_key = f"EVM_RPC_URLS_{chain_id}" if os.getenv(f"EVM_RPC_URLS_{chain_id}") else "EVM_RPC_URLS"
         for idx, url in enumerate(urls):
             label = "primary" if idx == 0 else f"backup{idx}"
             rpc_urls_to_try.append((url, label))
@@ -143,8 +190,7 @@ def get_web3_connection(
             # Do not cache it and do not return it; try the next URL.
             if actual_chain_id != chain_id:
                 logger.warning(
-                    f"Chain ID mismatch for {url_label} RPC: expected {chain_id}, got {actual_chain_id}. "
-                    "Trying next URL."
+                    f"Chain ID mismatch for {url_label} RPC: expected {chain_id}, got {actual_chain_id}. Trying next URL."
                 )
                 continue
 
@@ -162,8 +208,8 @@ def get_web3_connection(
             return w3
 
         except Exception as e:
-            last_error = e
-            logger.warning(f"Failed to connect to chain {chain_id} via {url_label} RPC: {e}")
+            last_error = scrub_rpc_error(e, rpc_url)
+            logger.warning(f"Failed to connect to chain {chain_id} via {url_label} RPC: {last_error}")
             # Continue to next URL
             continue
 
@@ -239,8 +285,8 @@ def get_saga_web3_connection(logger_instance: logging.Logger) -> tuple[Web3 | No
             return w3, chain_id
 
         except Exception as e:
-            last_error = e
-            logger_instance.warning(f"Failed to connect to Saga EVM via {url_label} RPC: {e}")
+            last_error = scrub_rpc_error(e, rpc_url)
+            logger_instance.warning(f"Failed to connect to Saga EVM via {url_label} RPC: {last_error}")
             # Continue to next URL
             continue
 
@@ -295,7 +341,7 @@ def validate_rpc_connection(
         return True, "", chain_id
 
     except Exception as e:
-        error_msg = f"Failed to connect to {network_name} RPC at {rpc_url}: {e}"
+        error_msg = f"Failed to connect to {network_name} RPC at {redact_rpc_url(rpc_url)}: {scrub_rpc_error(e, rpc_url)}"
         return False, error_msg, None
 
 

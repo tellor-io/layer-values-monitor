@@ -8,7 +8,12 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
-from layer_values_monitor.evm_connections import get_web3_connection, invalidate_web3_connection
+from layer_values_monitor.evm_connections import (
+    get_rpc_provider_count,
+    get_web3_connection,
+    invalidate_web3_connection,
+    scrub_rpc_error,
+)
 
 from telliot_core.apps.telliot_config import TelliotConfig
 from web3 import Web3
@@ -179,6 +184,12 @@ def _read_deposit_once(
     if w3 is None:
         return "error", "no RPC provider available"
 
+    endpoint = getattr(w3.provider, "endpoint_uri", None)
+
+    def describe(error: Exception) -> str:
+        # HTTP errors (e.g. 429) quote the full URL, which usually contains the provider's API key.
+        return scrub_rpc_error(error, endpoint) if isinstance(endpoint, str) else str(error)
+
     try:
         contract: Contract = w3.eth.contract(address=Web3.to_checksum_address(contract_address), abi=DEPOSITS_ABI)
         fn = contract.functions.deposits(deposit_id)
@@ -194,9 +205,9 @@ def _read_deposit_once(
             # Pin the read to that block's number so it cannot drift to a different head.
             return "ok", fn.call(block_identifier=cast("BlockIdentifier", block["number"]))
         except Exception as call_err:
-            return "error", f"deposits() call failed: {call_err}"
+            return "error", f"deposits() call failed: {describe(call_err)}"
     except Exception as e:
-        return "error", f"unexpected error: {e}"
+        return "error", f"unexpected error: {describe(e)}"
 
 
 async def fetch_deposit(
@@ -333,7 +344,9 @@ async def get_bridge_verdict(
         confirm_delay_s = get_confirm_delay_s()
     entered = time.time()
 
-    deposit, kind = await fetch_deposit(provider_builder, contract_address, deposit_id, sanity=True, logger=logger)
+    deposit, kind = await fetch_deposit(
+        provider_builder, contract_address, deposit_id, sanity=True, sleep=sleep, logger=logger
+    )
 
     if kind != "ok" or deposit is None:
         if kind == "ok":  # unreachable today (fetch pairs "ok" with a tuple); belt for future changes
@@ -353,12 +366,17 @@ async def get_bridge_verdict(
     await sleep(confirm_delay_s)
     # An honest report can only describe a deposit that existed before it, so finalized state at or
     # after the report time settles it, even with one provider. No report_ts: use now (conservative).
+    # Start with a backup but allow a full rotation back to the primary. The fast
+    # first read retains its usual retry budget even with a long list of providers.
+    count = getattr(provider_builder, "rpc_provider_count", 1)
     deposit2, kind2 = await fetch_deposit(
         provider_builder,
         contract_address,
         deposit_id,
         finalized_after=entered if report_ts is None else report_ts,
         first_attempt=1,
+        max_attempts=max(3, count) if isinstance(count, int) else 3,
+        sleep=sleep,
         sanity=True,
         logger=logger,
     )
@@ -397,4 +415,5 @@ def make_provider_builder(chain_id: int, rpc_url: str | None = None, logger: Any
             return endpoint.web3
         return w3
 
+    provider_builder.rpc_provider_count = get_rpc_provider_count(chain_id, rpc_url)  # type: ignore[attr-defined]
     return provider_builder
