@@ -35,6 +35,7 @@ from layer_values_monitor.bridge_ledger import (
     get_reconcile_interval,
 )
 from layer_values_monitor.bridge_networks import resolve_bridge_chain_id
+from layer_values_monitor.bridge_notifications import flush_bridge_alerts
 from layer_values_monitor.config_watcher import ConfigWatcher
 from layer_values_monitor.constants import DENOM
 from layer_values_monitor.custom_types import DisputeCategory, Metrics, Msg
@@ -43,9 +44,10 @@ from layer_values_monitor.dispute import equality_dispute_category
 from layer_values_monitor.trb_bridge import get_bridge_verdict, make_provider_builder
 
 DESC_RESOLVED = "🌉 **BRIDGE REPORT RESOLVED**"
-DESC_DISPUTED = "🌉 **BRIDGE REPORT DISPUTED**"
+DESC_QUEUED = "🌉 **BRIDGE DISPUTE QUEUED**"
 DESC_BAD_NOT_DISPUTED = "🌉 **BRIDGE REPORT BAD: NO DISPUTE SENT, DISPUTE BY HAND IF WARRANTED**"
 DESC_LATE_VERDICT = "🌉 **BRIDGE LATE VERDICT: BAD (dispute window missed)**"
+DESC_SUBMISSION_CUTOFF = "🚨 **BRIDGE LATE VERDICT: AUTO-SUBMISSION CUTOFF, DISPUTE BY HAND NOW**"
 DESC_DISPUTE_MANUAL = "🚨 **BRIDGE DISPUTE NOT SUBMITTED: DISPUTE BY HAND**"
 DESC_LEDGER_UNAVAILABLE = "🚨 **BRIDGE LEDGER UNAVAILABLE, REPORTS NOT BEING VERIFIED**"
 DESC_ESCALATION = "🚨 **BRIDGE REPORT STILL UNVERIFIED — DEPOSIT ABOUT TO BECOME CLAIMABLE**"
@@ -63,6 +65,19 @@ def _claimed_note(report_ts: float, at: float) -> str:
     if at - report_ts > CLAIMABLE_HOURS * 3600:
         return f" The deposit became claimable {CLAIMABLE_HOURS}h after the report and may already have been claimed."
     return ""
+
+
+def _late_verdict(report_ts: float, now: float) -> tuple[str, str]:
+    """Distinguish the automatic submission margin from the actual Layer deadline."""
+    deadline = report_ts + DISPUTE_WINDOW_HOURS * 3600
+    if now < deadline:
+        minutes = (deadline - now) / 60
+        remaining = f"{int(minutes)} min" if minutes >= 1 else "less than 1 min"
+        return DESC_SUBMISSION_CUTOFF, (
+            f"Automatic submission stopped. About {remaining} left at this check. "
+            f"Check Layer and dispute by hand before <t:{int(deadline)}:F> if warranted."
+        )
+    return DESC_LATE_VERDICT, f"The {DISPUTE_WINDOW_HOURS // 24}-day dispute window has closed."
 
 
 def _equality_dispute_category(metrics: Metrics | None) -> DisputeCategory | None:
@@ -132,42 +147,32 @@ async def _recheck_row(
         verdict_at = _now()
         error = "confirm read still zero-struct/mismatch vs report"
         if verdict_at >= row["report_ts"] + _SUBMIT_DEADLINE_S:
-            ledger.set_bad(row_id, error, verdict_at, dispute_pending=False)
-            bridge_ledger_alert(
-                DESC_LATE_VERDICT,
-                {
-                    "Tx Hash": tx_hash,
-                    "Deposit ID": deposit_id,
-                    "QueryId": row["query_id"],
-                    "Reporter": row["reporter"] or "?",
-                    "Meta ID": row["meta_id"],
-                    "Detail": f"BAD, but the {DISPUTE_WINDOW_HOURS // 24}-day dispute window closed before a verdict"
-                    + _claimed_note(row["report_ts"], verdict_at),
-                },
-            )
-            return
+            category = None
+            description, detail = _late_verdict(row["report_ts"], verdict_at)
+        else:
+            category, reason, metrics = _dispute_permission(row, config_watcher, logger)
+            if category is None and metrics is not None and metrics.alert_threshold <= 0:
+                ledger.set_bad(row_id, error, verdict_at, dispute_pending=False)
+                return
+            description = DESC_QUEUED if category else DESC_BAD_NOT_DISPUTED
+            detail = "Mismatch confirmed. Dispute queued for a Layer check." if category else f"No dispute sent. {reason}."
 
-        category, reason, metrics = _dispute_permission(row, config_watcher, logger)
-        # Verdict and the intent to dispute land in one UPDATE, before anything is queued.
-        ledger.set_bad(row_id, error, verdict_at, dispute_pending=category is not None)
-        queued = category is not None
-        if queued:
+        details = {
+            "Tx Hash": tx_hash,
+            "Deposit ID": deposit_id,
+            "QueryId": row["query_id"],
+            "Reporter": row["reporter"] or "?",
+            "Power": row["power"] or "?",
+            "Reported": reported,
+            "On-chain": trusted,
+            "Meta ID": row["meta_id"],
+            "Detail": detail + _claimed_note(row["report_ts"], verdict_at),
+        }
+        # Persist the verdict, submission intent and notification before any external side effect.
+        ledger.set_bad(row_id, error, verdict_at, dispute_pending=category is not None, alert=(description, details))
+        if category is not None:
             await _enqueue_dispute(row, category, disputes_q, logger)
-        # Alert-only operators must still hear about a confirmed bad report (dispute by hand).
-        if queued or metrics is None or metrics.alert_threshold > 0:
-            detail = "confirm read confirms mismatch; dispute queued" if queued else f"no dispute sent: {reason}"
-            details = {
-                "Tx Hash": tx_hash,
-                "Deposit ID": deposit_id,
-                "QueryId": row["query_id"],
-                "Reporter": row["reporter"] or "?",
-                "Power": row["power"] or "?",
-                "Reported": reported,
-                "On-chain": trusted,
-                "Meta ID": row["meta_id"],
-                "Detail": detail + _claimed_note(row["report_ts"], verdict_at),
-            }
-            bridge_ledger_alert(DESC_DISPUTED if queued else DESC_BAD_NOT_DISPUTED, details)
+        await flush_bridge_alerts(ledger, bridge_ledger_alert, logger, row_id=row_id)
         return
 
     if verdict == "pending":
@@ -216,27 +221,18 @@ async def _enqueue_dispute(row: dict, category: DisputeCategory, disputes_q: asy
     logger.info(f"🌉 Bridge reconciler queued {category} dispute for {row['tx_hash'][:16]}... (fee {fee}{DENOM})")
 
 
-async def _alert_manual_dispute(row: dict, reason: str, ledger: BridgeLedger, logger: logging.Logger) -> None:
-    """One alert per row, ever (persisted flag): the operator has to dispute by hand."""
-    if not ledger.claim_dispute_alert(row["id"]):
-        return
-    try:
-        bridge_ledger_alert(
-            DESC_DISPUTE_MANUAL,
-            {
-                "Tx Hash": row["tx_hash"],
-                "Deposit ID": row["deposit_id"],
-                "QueryId": row["query_id"],
-                "Reporter": row["reporter"] or "?",
-                "Power": row["power"] or "?",
-                "Meta ID": row["meta_id"],
-                # A timed-out submission may still have landed, so look before paying again.
-                "Detail": f"no automatic dispute will be submitted: {reason}; check the chain for an existing "
-                "dispute, then dispute by hand if warranted",
-            },
-        )
-    except Exception as e:
-        logger.error(f"bridge manual-dispute alert failed for {row['tx_hash'][:16]}...: {e}")
+def _alert_manual_dispute(row: dict, description: str, detail: str, ledger: BridgeLedger) -> None:
+    """Stop automatic attempts and persist the operator notification together."""
+    details = {
+        "Tx Hash": row["tx_hash"],
+        "Deposit ID": row["deposit_id"],
+        "QueryId": row["query_id"],
+        "Reporter": row["reporter"] or "?",
+        "Power": row["power"] or "?",
+        "Meta ID": row["meta_id"],
+        "Detail": detail,
+    }
+    ledger.claim_dispute_alert(row["id"], alert=(description, details))
 
 
 async def requeue_disputes(
@@ -245,20 +241,10 @@ async def requeue_disputes(
     config_watcher: ConfigWatcher | None,
     logger: logging.Logger,
     now: float,
-    recover_pending: bool,
+    status: str,
 ) -> None:
-    """Re-queue bad rows whose dispute was lost (restart) or failed, within strict limits.
-
-    `pending` rows are only re-queued before a process has queued anything itself (the queue was in
-    memory, so anything pending then is orphaned); later in the same process they may be in flight.
-    `failed` rows are retried every cycle until MAX_DISPUTE_ATTEMPTS. Both stop DISPUTE_RESUBMIT_HOURS
-    after the verdict, and every re-queue re-checks the current config like a fresh verdict.
-    """
-    # Read both lists before queueing anything: re-queueing a failed row marks it pending, and
-    # reading pending rows after that would queue the same dispute twice.
-    rows = ledger.open_disputes(DISPUTE_PENDING) if recover_pending else []
-    rows += ledger.open_disputes(DISPUTE_FAILED)
-    for row in rows:
+    """Recover inherited pending rows at startup, or retry failed submissions on a regular cycle."""
+    for row in ledger.open_disputes(status):
         try:
             await _requeue_one(row, ledger, disputes_q, config_watcher, logger, now)
         except Exception as e:
@@ -274,12 +260,15 @@ async def _requeue_one(
     now: float,
 ) -> None:
     verdict_ts = row["verdict_ts"] if row["verdict_ts"] is not None else row["state_ts"]
+    claim_note = _claimed_note(row["report_ts"], now)
+    if now >= row["report_ts"] + _SUBMIT_DEADLINE_S:
+        description, detail = _late_verdict(row["report_ts"], now)
+        _alert_manual_dispute(row, description, detail + claim_note, ledger)
+        return
     if row["dispute_status"] == DISPUTE_FAILED and row["dispute_attempts"] >= MAX_DISPUTE_ATTEMPTS:
         reason = f"{row['dispute_attempts']} submission attempts failed"
     elif now - verdict_ts > DISPUTE_RESUBMIT_HOURS * 3600:
-        reason = f"more than {DISPUTE_RESUBMIT_HOURS}h since the verdict; not re-submitting automatically"
-    elif now >= row["report_ts"] + _SUBMIT_DEADLINE_S:
-        reason = "the dispute window is about to close"
+        reason = f"more than {DISPUTE_RESUBMIT_HOURS}h since the verdict"
     else:
         category, reason, _ = _dispute_permission(row, config_watcher, logger)
         if category is not None:
@@ -288,7 +277,8 @@ async def _requeue_one(
             await _enqueue_dispute(row, category, disputes_q, logger)
             return
         reason = f"disputes no longer permitted by config ({reason})"
-    await _alert_manual_dispute(row, reason + _claimed_note(row["report_ts"], now), ledger, logger)
+    detail = f"Automatic submission stopped ({reason}). Check Layer for a dispute, then dispute by hand if warranted."
+    _alert_manual_dispute(row, DESC_DISPUTE_MANUAL, detail + claim_note, ledger)
 
 
 async def check_deadlines(
@@ -329,24 +319,25 @@ async def run_reconcile_cycle(
     confirm_delay_s: float | None = None,
     recover_pending: bool = False,
 ) -> bool:
-    """One full reconciler pass: dispute re-queues, rechecks, then deadline escalation.
-
-    recover_pending is True until a process's first successful re-queue pass (see
-    requeue_disputes). Returns False only when that recovery pass failed: the rest of the cycle is
-    then skipped, because a dispute queued now would look orphaned to the next recovery attempt.
-    """
+    """Run one cycle. Standalone callers can also recover pending rows on a fresh queue."""
     now = time.time() if now is None else now
     chain_id = chain_id if chain_id is not None else resolve_bridge_chain_id(logger=logger)
     if interval is None:
         interval = get_reconcile_interval()
 
+    if recover_pending:
+        try:
+            await requeue_disputes(ledger, disputes_q, config_watcher, logger, now, DISPUTE_PENDING)
+        except Exception as e:
+            logger.error(f"bridge dispute recovery failed: {e}")
+            return False
     try:
-        await requeue_disputes(ledger, disputes_q, config_watcher, logger, now, recover_pending)
+        await requeue_disputes(ledger, disputes_q, config_watcher, logger, now, DISPUTE_FAILED)
     except Exception as e:
         logger.error(f"bridge dispute requeue pass failed: {e}")
-        if recover_pending:
-            return False
 
+    # Deliver both previously interrupted notifications and any newly staged manual alerts.
+    await flush_bridge_alerts(ledger, bridge_ledger_alert, logger)
     due = ledger.due_for_recheck(now=now, interval=interval)
     if due:
         logger.info(f"bridge reconciler: rechecking {len(due)} row(s)")
@@ -403,11 +394,12 @@ async def bridge_reconcile_loop(
                             logger.error(f"Bridge ledger alert failed: {alert_err}")
                     continue
                 logger.info(f"Bridge reconciler ledger: {ledger.path}")
-            recovered = await run_reconcile_cycle(
-                ledger, disputes_q, config_watcher, logger, interval=interval, recover_pending=recover_pending
-            )
-            if recovered:
+            if recover_pending:
+                # Once recovery succeeds, pending rows can be in flight. A failure anywhere
+                # in the regular cycle must never cause this process to queue them again.
+                await requeue_disputes(ledger, disputes_q, config_watcher, logger, time.time(), DISPUTE_PENDING)
                 recover_pending = False
+            await run_reconcile_cycle(ledger, disputes_q, config_watcher, logger, interval=interval)
         except asyncio.CancelledError:
             logger.info("Bridge reconciler cancelled, shutting down")
             raise

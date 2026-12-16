@@ -108,23 +108,34 @@ for the reconciler. Tier 2 keeps the confirm read — a zero-struct or a mismatc
   already `good` or `bad` is skipped.
 - **Tier 2** (reconciler task) runs a cycle at startup, then every `BRIDGE_RECONCILE_INTERVAL`
   seconds: it re-reads every `unverified` row **forever** with the confirm read (no retry cap,
-  no expiry). A report can be disputed until it is 21 days old, so a `bad` verdict disputes up to
-  that point (minus a 1h submission margin) and only a verdict later than that alerts "LATE VERDICT".
+  no expiry). Automatic submissions stop one hour before the 21-day dispute deadline.
+  During that last hour, the alert gives the manual deadline and the time remaining at the
+  check. Once the deadline passes, it says the window has closed.
   12h after the report the deposit becomes *claimable*; a bad verdict past that point still disputes,
   and its alert warns the deposit may already have been claimed. A row still unverified ~10h in
   escalates once with a "STILL UNVERIFIED — DEPOSIT ABOUT TO BECOME CLAIMABLE" alert.
-- **Dispute lifecycle**: a bad verdict and `dispute_status='pending'` are written in one update before
-  the dispute is queued; the dispute processor then records `submitted` (broadcast accepted, not proven
-  final) with the tx hash, or `failed` (attempts + 1). The queue is in memory, so on the first reconciler
-  cycle after a restart rows left `pending` are re-queued, and `failed` rows are retried each cycle up to
-  3 attempts. Re-queues stop 12h after the verdict, far below the ~2 days after which a duplicate could
-  buy a paid new round, and re-check the current config (disputes enabled, type supported, not
-  deprecated). When they stop, one alert asks you to dispute by hand. If the keyring is invalid, rows stay
-  `pending`: fix the key and restart. Rows migrated as already `bad` are never queued.
+- **Dispute lifecycle**. An eligible bad verdict and `dispute_status='pending'` are written together
+  before the dispute is queued. On every attempt the worker first runs `layerd query dispute disputes`
+  against the configured Layer RPC. It checks the reporter, query ID, meta ID and category across
+  all pages. A matching dispute is recorded as `existing` and stops the submission to avoid paying
+  for another round. An expired, unpaid dispute marked `FAILED` allows a fresh proposal.
+  An inconclusive lookup prevents broadcast and counts toward the same three-attempt limit as
+  a failed submission. An accepted broadcast is recorded as `submitted` with its transaction hash.
+  Final inclusion still needs to be confirmed on Layer.
+- **Recovery**. The reconciler restores inherited `pending` rows once at startup. It retries `failed`
+  rows on subsequent cycles, checking the current configuration each time. Retries stop 12 hours
+  after the verdict or at the automatic submission cutoff, whichever comes first. If the keyring is
+  invalid, rows stay `pending` until you fix the key and restart. Rows migrated as already `bad`
+  are never queued.
+- **Alert delivery**. SQLite stores bad-verdict, existing-dispute and manual-action alerts alongside
+  the state changes that trigger them. The reconciler retries undelivered alerts after an outage
+  or restart until the primary Discord webhook returns HTTP 2xx. The optional webhooks are
+  best effort. A crash between delivery and the SQLite acknowledgement can repeat an alert.
 - **Confirm read**: it reads the provider's `finalized` block and accepts it only if that block is
   no older than the report (an honest report can only describe a deposit that already existed),
   so a lagging node cannot cause a dispute. On Ethereum a dispute therefore normally follows
-  roughly 15 to 20 minutes after the report. If no provider has such a finalized block yet, or
+  roughly 15 to 20 minutes after the report. The confirm read can rotate through every configured
+  provider, including the primary after the backups. If no provider has such a finalized block yet, or
   none supports the `finalized` tag, the row stays `unverified` and is retried.
 - **Alert-only mode** (disputes disabled, deprecated query type, or no config): a confirmed `bad`
   report still sends a Discord alert (unless the type's `alert_threshold` is 0) with reporter, power, reported and

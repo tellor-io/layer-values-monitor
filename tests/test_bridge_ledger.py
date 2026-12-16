@@ -1,9 +1,11 @@
 """Tests for the bridge deposit ledger (SQLite journal)."""
 
+import json
 import sqlite3
 import time
 
 from layer_values_monitor.bridge_ledger import (
+    DISPUTE_EXISTING,
     STATUS_BAD,
     STATUS_GOOD,
     STATUS_UNVERIFIED,
@@ -225,6 +227,55 @@ class TestDisputeColumns:
         assert (row["dispute_status"], row["dispute_tx"]) == ("submitted", "ABC")
         assert ledger.claim_dispute_alert(row_id) is True
         assert ledger.claim_dispute_alert(row_id) is False
+
+    def test_set_bad_stages_alert_payload_atomically(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.set_bad(row_id, "why", now=123.0, dispute_pending=False, alert=("BAD", {"Tx": "0xtx1"}))
+        pending = ledger.pending_alerts()
+        assert len(pending) == 1
+        assert pending[0]["description"] == "BAD"
+        assert json.loads(pending[0]["details_json"]) == {"Tx": "0xtx1"}
+
+        path = ledger.path
+        ledger.close()
+        reopened = BridgeLedger(path)
+        try:
+            assert len(reopened.pending_alerts()) == 1
+            assert reopened.get_by_id(row_id)["status"] == STATUS_BAD
+        finally:
+            reopened.close()
+
+    def test_set_bad_rolls_back_verdict_when_alert_payload_is_invalid(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        with pytest.raises(TypeError):
+            ledger.set_bad(row_id, "why", now=123.0, dispute_pending=False, alert=("BAD", {"bad": object()}))
+        assert ledger.get_by_id(row_id)["status"] == STATUS_UNVERIFIED
+        assert ledger.pending_alerts() == []
+
+    def test_claim_manual_alert_stages_once(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        alert = ("MANUAL", {"Tx": "0xtx1"})
+        assert ledger.claim_dispute_alert(row_id, alert=alert) is True
+        assert ledger.claim_dispute_alert(row_id, alert=alert) is False
+        assert ledger.get_by_id(row_id)["dispute_alerted"] == 1
+        assert len(ledger.pending_alerts()) == 1
+
+    def test_record_existing_dispute_stages_alert_and_preserves_attempts(self, ledger):
+        insert(ledger)
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.record_dispute_failed(row_id)
+        ledger.record_existing_dispute(row_id, "existing-123", alert=("EXISTING", {"Tx": "0xtx1"}))
+        row = ledger.get_by_id(row_id)
+        assert (row["dispute_status"], row["dispute_tx"], row["last_error"], row["dispute_attempts"]) == (
+            DISPUTE_EXISTING,
+            None,
+            "existing dispute: existing-123",
+            1,
+        )
+        assert len(ledger.pending_alerts()) == 1
 
 
 class TestStatusMigration:

@@ -1,7 +1,9 @@
 """process_disputes writes its result back to the bridge ledger row carried by the Msg."""
 
 import asyncio
-from unittest.mock import MagicMock, patch
+import base64
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from layer_values_monitor.bridge_ledger import STATUS_BAD, STATUS_UNVERIFIED, BridgeLedger
 from layer_values_monitor.custom_types import Msg
@@ -31,7 +33,7 @@ def fast_sleep(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", quick)
 
 
-async def run_processor(msgs, ledger_getter, tx_result=None, keyring_ok=True):
+async def run_processor(msgs, ledger_getter, tx_result=None, keyring_ok=True, pages=None, query_exit=0):
     """Feed msgs through process_disputes, then cancel it once the queue is drained."""
     q = asyncio.Queue()
     for m in msgs:
@@ -42,7 +44,17 @@ async def run_processor(msgs, ledger_getter, tx_result=None, keyring_ok=True):
         calls.append(kwargs["reporter"])
         return tx_result
 
+    def query(*cmd, **kwargs):
+        assert cmd[:4] == ("bin", "query", "dispute", "disputes")
+        assert cmd[cmd.index("--node") + 1] == "rpc"
+        offset = int(cmd[cmd.index("--page-offset") + 1])
+        page = pages[offset] if pages is not None else {"pagination": {}}
+        proc = MagicMock(returncode=query_exit)
+        proc.communicate = AsyncMock(return_value=(json.dumps(page).encode(), b""))
+        return proc
+
     with (
+        patch("layer_values_monitor.dispute.asyncio.create_subprocess_exec", new=AsyncMock(side_effect=query)),
         patch("layer_values_monitor.dispute.validate_keyring_config", return_value=keyring_ok),
         patch("layer_values_monitor.dispute.propose_msg", new=fake_propose),
         patch("layer_values_monitor.dispute.get_bridge_ledger", side_effect=ledger_getter),
@@ -58,7 +70,96 @@ async def run_processor(msgs, ledger_getter, tx_result=None, keyring_ok=True):
 
 
 def msg(row_id, reporter="r"):
-    return Msg(reporter, "0xq", "42", "warning", "10loya", ledger_id=row_id)
+    return Msg(reporter, "0x" + "ab" * 32, "42", "warning", "10loya", ledger_id=row_id)
+
+
+def dispute_entry(dispute_id=7, reporter="r", meta_id="42", query_id="ab" * 32, category=1, status=3):
+    return {
+        "disputeId": str(dispute_id),
+        "metadata": {
+            "dispute_id": str(dispute_id),
+            "dispute_category": category,
+            "dispute_status": status,
+            "initial_evidence": {"reporter": reporter, "query_id": query_id, "meta_id": meta_id},
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query_id,category",
+    [
+        ("AB" * 32, "DISPUTE_CATEGORY_WARNING"),
+        (base64.b64encode(bytes.fromhex("ab" * 32)).decode(), 1),
+        (base64.b64encode(b"ab" * 32).decode(), "1"),
+    ],
+)
+async def test_existing_onchain_dispute_prevents_paid_round_even_on_later_page(ledger, query_id, category):
+    pages = {
+        0: {"pagination": {"next_key": "AAAAAAAAAAc="}, "disputes": [dispute_entry(6, meta_id="41")]},
+        1: {"pagination": {}, "disputes": [dispute_entry(query_id=query_id, category=category)]},
+    }
+    calls = await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result="UNEXPECTED", pages=pages)
+    assert calls == []
+    row = ledger.get_by_id(ledger.row_id)
+    assert row["dispute_status"] == "existing"
+    assert row["dispute_tx"] is None
+    assert row["dispute_attempts"] == 0
+    assert json.loads(ledger.pending_alerts()[0]["details_json"])["Dispute ID"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_retry_finds_latest_dispute_round(ledger):
+    await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result=None)
+    ledger.mark_dispute_pending(ledger.row_id)
+    pages = {
+        0: {"pagination": {"next_key": "more"}, "disputes": [dispute_entry(7)]},
+        1: {"pagination": {}, "disputes": [dispute_entry(12, status=1)]},
+    }
+    calls = await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result="UNEXPECTED", pages=pages)
+    assert calls == []
+    assert ledger.get_by_id(ledger.row_id)["dispute_attempts"] == 1
+    assert json.loads(ledger.pending_alerts()[0]["details_json"])["Dispute ID"] == "12"
+
+
+@pytest.mark.asyncio
+async def test_unrelated_or_expired_unpaid_dispute_does_not_block_new_dispute(ledger):
+    entries = [
+        dispute_entry(1, reporter="other"),
+        dispute_entry(2, category=2),
+        dispute_entry(3, meta_id="41"),
+        dispute_entry(4, query_id="cd" * 32),
+        dispute_entry(5, status="DISPUTE_STATUS_FAILED"),
+    ]
+    pages = {0: {"pagination": {"next_key": None}, "disputes": entries}}
+    calls = await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result="TX", pages=pages)
+    assert calls == ["r"]
+    assert ledger.get_by_id(ledger.row_id)["dispute_status"] == "submitted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "page",
+    [
+        {},
+        {"pagination": {"next_key": "more"}},
+        {"pagination": {"total": "2"}, "disputes": [dispute_entry(reporter="other")]},
+        {"pagination": {}, "disputes": [{}]},
+        {"pagination": {}, "disputes": [dispute_entry(query_id="broken")]},
+    ],
+)
+async def test_inconclusive_dispute_query_blocks_broadcast_and_allows_retry(ledger, page):
+    calls = await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result="UNEXPECTED", pages={0: page})
+    assert calls == []
+    assert ledger.get_by_id(ledger.row_id)["dispute_status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cli_failure_cannot_be_mistaken_for_an_empty_dispute_list(ledger):
+    calls = await run_processor([msg(ledger.row_id)], lambda: ledger, tx_result="UNEXPECTED", query_exit=1)
+    assert calls == []
+    row = ledger.get_by_id(ledger.row_id)
+    assert (row["dispute_status"], row["dispute_attempts"]) == ("failed", 1)
 
 
 @pytest.mark.asyncio

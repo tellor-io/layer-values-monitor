@@ -7,6 +7,7 @@ the UNIQUE(tx_hash, query_id, reporter, reported_json) constraint is the idempot
 catch-up replays. One tx can carry several reports, so tx_hash alone is not an identity.
 
 Schema:
+    bridge_alerts    durable notifications awaiting or recording delivery to Discord
     bridge_deposits  one row per Layer report (integer id; unique per tx_hash/query/reporter/value)
 """
 
@@ -34,15 +35,15 @@ RECHECK_STATUSES = (STATUS_UNVERIFIED,)
 DISPUTE_PENDING = "pending"  # queued (or about to be); the queue is in memory, so a restart loses it
 DISPUTE_SUBMITTED = "submitted"
 DISPUTE_FAILED = "failed"
+DISPUTE_EXISTING = "existing"
 
 # The chain accepts a dispute until the report is 21 days old. The 12h mark is only when a bridge
 # deposit becomes claimable (a claimed deposit is hard to undo), not the end of the dispute window.
 DISPUTE_WINDOW_HOURS = 21 * 24
 DISPUTE_SUBMIT_MARGIN_HOURS = 1  # stop submitting this long before the window closes
 CLAIMABLE_HOURS = 12
-# Re-queue a pending/failed dispute only this long after the verdict. A resubmission of a dispute that
-# already landed is rejected (gas only) while that dispute is in prevote/voting; only once its vote
-# ends Unresolved, about 2 days later, would a duplicate buy a paid new round. 12h is far below that.
+# Bound local retries independently of the Layer preflight. Another operator
+# may already have disputed the same report well before our verdict.
 DISPUTE_RESUBMIT_HOURS = 12
 MAX_DISPUTE_ATTEMPTS = 3
 
@@ -104,6 +105,19 @@ CREATE TABLE {name} (
 )
 """
 
+_ALERT_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS bridge_alerts (
+    id              INTEGER PRIMARY KEY,
+    bridge_id       INTEGER NOT NULL,
+    description     TEXT NOT NULL,
+    details_json    TEXT NOT NULL,
+    created_ts      REAL NOT NULL,
+    delivered       INTEGER NOT NULL DEFAULT 0,
+    delivered_ts    REAL,
+    UNIQUE (bridge_id, description, details_json)
+)
+"""
+
 # Columns carried over from the old tx_hash-keyed table. The key parts that were nullable become ''
 # so the UNIQUE constraint holds (SQLite treats NULLs as distinct).
 _ROW_COLUMNS = (
@@ -142,6 +156,7 @@ class BridgeLedger:
             DROP TABLE IF EXISTS meta;
             """
         )
+        self.conn.execute(_ALERT_TABLE_DDL)
         # one-time status migration to the three-status vocabulary. Old stranded statuses
         # map to `unverified` on purpose: previously-terminal rows resume retrying.
         self.conn.execute(
@@ -259,21 +274,35 @@ class BridgeLedger:
         )
         self.conn.commit()
 
-    def set_bad(self, row_id: int, error: str, now: float, dispute_pending: bool) -> None:
+    def set_bad(
+        self,
+        row_id: int,
+        error: str,
+        now: float,
+        dispute_pending: bool,
+        *,
+        alert: tuple[str, dict] | None = None,
+    ) -> None:
         """Record a bad verdict and, in the SAME update, mark its dispute pending.
 
         One statement means a crash can never leave a bad row without a recorded intent to dispute:
         a restart finds the row `pending` and re-queues it (the queue itself is in memory).
+
+        When ``alert`` is provided, the alert payload is staged in the same SQLite transaction as
+        the verdict. A Discord outage therefore cannot lose an alert between recording the verdict
+        and attempting delivery.
         """
-        self.conn.execute(
-            """
-            UPDATE bridge_deposits
-            SET status = ?, state_ts = ?, last_error = ?, verdict_ts = ?, dispute_status = ?
-            WHERE id = ?
-            """,
-            (STATUS_BAD, now, error, now, DISPUTE_PENDING if dispute_pending else None, row_id),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE bridge_deposits
+                SET status = ?, state_ts = ?, last_error = ?, verdict_ts = ?, dispute_status = ?
+                WHERE id = ?
+                """,
+                (STATUS_BAD, now, error, now, DISPUTE_PENDING if dispute_pending else None, row_id),
+            )
+            if alert is not None:
+                self._stage_alert(row_id, alert)
 
     def get(self, tx_hash: str) -> dict | None:
         """First bridge report row (lowest id) of a tx_hash; a tx may carry several, see find()."""
@@ -335,7 +364,7 @@ class BridgeLedger:
     # ------------------------------------------------------------------
 
     def open_disputes(self, dispute_status: str) -> list[dict]:
-        """Bad rows in one dispute_status whose manual-dispute alert has not been sent yet."""
+        """Bad rows in one dispute_status still eligible for recovery or retry."""
         rows = self.conn.execute(
             "SELECT * FROM bridge_deposits WHERE status = ? AND dispute_status = ? AND dispute_alerted = 0 ORDER BY id",
             (STATUS_BAD, dispute_status),
@@ -363,13 +392,67 @@ class BridgeLedger:
         )
         self.conn.commit()
 
-    def claim_dispute_alert(self, row_id: int) -> bool:
-        """Flag the manual-dispute alert as sent; True only for the caller that flips it (alert-once)."""
-        cur = self.conn.execute(
-            "UPDATE bridge_deposits SET dispute_alerted = 1 WHERE id = ? AND dispute_alerted = 0", (row_id,)
+    def claim_dispute_alert(self, row_id: int, alert: tuple[str, dict] | None = None) -> bool:
+        """Claim the manual-dispute alert once and optionally stage its payload atomically.
+
+        The claim prevents the reconciler from enqueuing another automatic dispute. Delivery is
+        handled separately by :func:`bridge_notifications.flush_bridge_alerts`, so a failed HTTP
+        request leaves the staged alert pending for a later retry.
+        """
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE bridge_deposits SET dispute_alerted = 1 WHERE id = ? AND dispute_alerted = 0", (row_id,)
+            )
+            if cur.rowcount > 0 and alert is not None:
+                self._stage_alert(row_id, alert)
+            return cur.rowcount > 0
+
+    def record_existing_dispute(self, row_id: int, dispute_id: str, alert: tuple[str, dict] | None = None) -> None:
+        """Record that a dispute already exists and stage its operator alert atomically.
+
+        ``dispute_id`` is retained in ``last_error`` for audit. ``dispute_tx`` remains reserved
+        for a transaction broadcast by this process. This status is distinct from ``submitted``
+        because the monitor discovered an existing on-chain dispute and did not broadcast one.
+        """
+        with self.conn:
+            self.conn.execute(
+                "UPDATE bridge_deposits SET dispute_status = ?, last_error = ? WHERE id = ?",
+                (DISPUTE_EXISTING, f"existing dispute: {dispute_id}", row_id),
+            )
+            if alert is not None:
+                self._stage_alert(row_id, alert)
+
+    def pending_alerts(self, row_id: int | None = None) -> list[dict]:
+        """Return undelivered alert rows, optionally limited to one bridge row."""
+        if row_id is None:
+            rows = self.conn.execute("SELECT * FROM bridge_alerts WHERE delivered = 0 ORDER BY id").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM bridge_alerts WHERE delivered = 0 AND bridge_id = ? ORDER BY id", (row_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def acknowledge_alert(self, alert_id: int, delivered_ts: float | None = None) -> bool:
+        """Mark one staged alert delivered, returning True only for the first acknowledgement."""
+        delivered_ts = time.time() if delivered_ts is None else delivered_ts
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE bridge_alerts SET delivered = 1, delivered_ts = ? WHERE id = ? AND delivered = 0",
+                (delivered_ts, alert_id),
+            )
+            return cur.rowcount > 0
+
+    def _stage_alert(self, row_id: int, alert: tuple[str, dict]) -> None:
+        """Insert an alert payload inside the caller's transaction."""
+        description, details = alert
+        self.conn.execute(
+            """
+            INSERT INTO bridge_alerts (bridge_id, description, details_json, created_ts)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(bridge_id, description, details_json) DO NOTHING
+            """,
+            (row_id, description, json.dumps(details), time.time()),
         )
-        self.conn.commit()
-        return cur.rowcount > 0
 
 
 def _reported_text(reported_value: dict | None) -> str:

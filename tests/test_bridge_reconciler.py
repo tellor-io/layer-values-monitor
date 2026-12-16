@@ -122,7 +122,7 @@ class TestRecheckLogic:
         assert msg.category == "warning"
         assert msg.meta_id == "42"
         assert msg.query_id == "0xq"
-        assert "DISPUTED" in alert.call_args.args[0]
+        assert "DISPUTE QUEUED" in alert.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_verdict_bad_past_window_alerts_late_without_dispute(self, ledger):
@@ -240,12 +240,26 @@ class TestBridgeReportsSharingATx:
 
 class TestDisputeWindow:
     @pytest.mark.asyncio
+    async def test_submission_margin_keeps_manual_dispute_window_open(self, ledger):
+        now = time.time()
+        add_row(ledger, report_ts=now - 21 * 86400 + 1800)
+        q = asyncio.Queue()
+        with patch("layer_values_monitor.bridge_reconciler._now", return_value=now):
+            alert = await run_cycle_with_verdict(ledger, q, ("bad", WRONG))
+        assert q.empty()
+        description, details = alert.call_args.args
+        assert "DISPUTE BY HAND" in description
+        assert "30 min" in details["Detail"]
+        assert "closed" not in details["Detail"]
+        assert details["Meta ID"] == "42"
+
+    @pytest.mark.asyncio
     async def test_bad_verdict_at_13h_still_disputes_and_warns_about_claim(self, ledger):
         add_row(ledger, report_ts=time.time() - 13 * 3600)
         q = asyncio.Queue()
         alert = await run_cycle_with_verdict(ledger, q, ("bad", WRONG))
         assert q.qsize() == 1
-        assert "DISPUTED" in alert.call_args.args[0]
+        assert "DISPUTE QUEUED" in alert.call_args.args[0]
         assert "already have been claimed" in alert.call_args.args[1]["Detail"]
 
     @pytest.mark.asyncio
@@ -284,6 +298,63 @@ class TestDisputeWindow:
 
 
 class TestDisputeLifecycle:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("remaining", [1800, 0])
+    async def test_recovery_uses_the_actual_manual_deadline(self, ledger, remaining):
+        now = 1_000_000_000.0
+        add_row(ledger, report_ts=now - 21 * 86400 + remaining)
+        ledger.set_bad(ledger.get("0xtx1")["id"], "bad", now - 7200, dispute_pending=True)
+        q = asyncio.Queue()
+        alert = await cycle(ledger, q, now, recover=True)
+        assert q.empty()
+        description, details = alert.call_args.args
+        if remaining:
+            assert "DISPUTE BY HAND" in description and "30 min" in details["Detail"]
+        else:
+            assert "DISPUTE BY HAND" not in description and "closed" in details["Detail"]
+
+    @pytest.mark.asyncio
+    async def test_manual_alert_retries_after_transient_failure_and_restart(self, ledger):
+        now = time.time()
+        add_row(ledger, report_ts=now - 3600)
+        row_id = ledger.get("0xtx1")["id"]
+        ledger.set_bad(row_id, "bad", now - 600, dispute_pending=True)
+        for _ in range(3):
+            ledger.record_dispute_failed(row_id)
+        q = asyncio.Queue()
+        with patch("layer_values_monitor.bridge_reconciler.bridge_ledger_alert", side_effect=ConnectionError):
+            await run_reconcile_cycle(ledger, q, make_config_watcher(), MagicMock(), chain_id=1)
+
+        reopened = BridgeLedger(ledger.path)
+        try:
+            retry = await cycle(reopened, q, now + 120, recover=True)
+            again = await cycle(reopened, q, now + 240, recover=False)
+            assert q.empty()
+            retry.assert_called_once()
+            assert "DISPUTE BY HAND" in retry.call_args.args[0]
+            again.assert_not_called()
+        finally:
+            reopened.close()
+
+    @pytest.mark.asyncio
+    async def test_alert_only_bad_verdict_retries_failed_delivery(self, ledger):
+        add_row(ledger, report_ts=time.time() - 3600)
+        q = asyncio.Queue()
+        provider, verdict = patched(("bad", WRONG))
+        with (
+            provider,
+            verdict,
+            patch("layer_values_monitor.bridge_reconciler.bridge_ledger_alert", side_effect=ConnectionError),
+        ):
+            await run_reconcile_cycle(ledger, q, make_config_watcher(warning=0), MagicMock(), interval=0, chain_id=1)
+        assert ledger.get("0xtx1")["status"] == STATUS_BAD
+        retry = await cycle(ledger, q, time.time() + 120, recover=False)
+        again = await cycle(ledger, q, time.time() + 240, recover=False)
+        assert q.empty()
+        retry.assert_called_once()
+        assert retry.call_args.args[1]["On-chain"] == WRONG
+        again.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_bad_verdict_writes_pending_with_ledger_id_before_queueing(self, ledger):
         add_row(ledger, report_ts=time.time() - 3600)
@@ -520,6 +591,24 @@ def test_oversized_reported_value_still_fits_in_a_discord_message(monkeypatch):
 
 
 class TestStartupRecovery:
+    @pytest.mark.asyncio
+    async def test_startup_recovery_is_once_even_if_later_read_fails(self, ledger, monkeypatch):
+        self._bad_row(ledger, "0xtx1")
+        q = asyncio.Queue()
+        sleeps = 0
+
+        async def sleep(delay):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 2:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(ledger, "due_for_recheck", MagicMock(side_effect=[sqlite3.OperationalError("locked"), []]))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await bridge_reconcile_loop(q, make_config_watcher(), MagicMock(), ledger=ledger, interval=1)
+        assert [q.get_nowait().ledger_id for _ in range(q.qsize())] == [ledger.get("0xtx1")["id"]]
+
     def _bad_row(self, ledger, tx_hash, failed=False):
         now = time.time()
         add_row(ledger, tx_hash=tx_hash, report_ts=now - 3600)
