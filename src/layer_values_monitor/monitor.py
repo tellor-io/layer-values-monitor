@@ -459,6 +459,43 @@ def _block_has_new_report(block_events: dict[str, Any] | None) -> bool:
     return False
 
 
+async def _catchup_missed_blocks(
+    uri: str, height_tracker: HeightTracker, q: asyncio.Queue, logger: logging.Logger
+) -> None:
+    """Replay missed blocks into the raw-data queue, clamped to max_catchup_blocks.
+
+    Runs once before the first connection of a process and once after a dropped
+    connection. A fresh cursor starts at 0, so the startup pass can only see the
+    most recent max_catchup_blocks blocks; get_missed_range clamps both passes
+    identically, and bridge rows are idempotent under replay (terminal-row skip,
+    primary-key tx_hash), so a startup replay cannot re-dispute finished work.
+    """
+    try:
+        # Get current height from RPC
+        current_height = await get_current_height(uri)
+        if current_height:
+            missed_range = height_tracker.get_missed_range(current_height)
+            if missed_range:
+                start_height, end_height = missed_range
+                total_missed = end_height - start_height + 1
+
+                # Log if we're limiting catch-up
+                if total_missed > height_tracker.max_catchup_blocks:
+                    logger.warning(
+                        f"⚠️ CATCHUP LIMITED - {total_missed} blocks missed, "
+                        f"processing only last {height_tracker.max_catchup_blocks} blocks "
+                        f"({start_height}-{end_height}) to prevent stale price comparisons"
+                    )
+                else:
+                    logger.info(f"✅ Processing {total_missed} missed blocks ({start_height}-{end_height})")
+
+                await process_missed_blocks(uri, start_height, end_height, q, logger)
+                height_tracker.update(current_height)
+                logger.info("✅ Catch-up processing completed successfully")
+    except Exception as e:
+        logger.error(f"Failed to process missed blocks: {e}")
+
+
 async def listen_to_websocket_events(
     uri: str, queries: list[str], q: asyncio.Queue, logger: logging.Logger, height_tracker: HeightTracker
 ) -> None:
@@ -470,6 +507,12 @@ async def listen_to_websocket_events(
     logger: logger instance
     height_tracker: height tracker to detect missed blocks
     """
+    # A fresh process has no memory of the previous instance: blocks sealed before this
+    # connection would be dropped with no row, no alert and no dispute. The replay is the
+    # same clamped pass the reconnect path runs (see _catchup_missed_blocks).
+    console_logger.info("🔄 Startup catch-up: checking for missed blocks before connecting...")
+    await _catchup_missed_blocks(uri, height_tracker, q, logger)
+
     console_logger.info(f"🔌 Connecting to WebSocket at ws://{uri}/websocket...")
 
     ws_uri = f"ws://{uri}/websocket"
@@ -600,30 +643,7 @@ async def listen_to_websocket_events(
 
         # Process missed blocks on reconnection
         if retry_count == 0:  # Only on first reconnection attempt
-            try:
-                # Get current height from RPC
-                current_height = await get_current_height(uri)
-                if current_height:
-                    missed_range = height_tracker.get_missed_range(current_height)
-                    if missed_range:
-                        start_height, end_height = missed_range
-                        total_missed = end_height - start_height + 1
-
-                        # Log if we're limiting catch-up
-                        if total_missed > height_tracker.max_catchup_blocks:
-                            logger.warning(
-                                f"⚠️ CATCHUP LIMITED - {total_missed} blocks missed, "
-                                f"processing only last {height_tracker.max_catchup_blocks} blocks "
-                                f"({start_height}-{end_height}) to prevent stale price comparisons"
-                            )
-                        else:
-                            logger.info(f"✅ Processing {total_missed} missed blocks ({start_height}-{end_height})")
-
-                        await process_missed_blocks(uri, start_height, end_height, q, logger)
-                        height_tracker.update(current_height)
-                        logger.info("✅ Catch-up processing completed successfully")
-            except Exception as e:
-                logger.error(f"Failed to process missed blocks: {e}")
+            await _catchup_missed_blocks(uri, height_tracker, q, logger)
 
         # Calculate delay with exponential backoff and jitter for reconnection
         delay = min(base_delay * (2**retry_count), max_delay)

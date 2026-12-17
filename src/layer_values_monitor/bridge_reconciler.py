@@ -35,7 +35,8 @@ from layer_values_monitor.dispute import equality_dispute_category
 from layer_values_monitor.trb_bridge import get_bridge_verdict, make_provider_builder
 
 DESC_RESOLVED = "🌉 **BRIDGE REPORT RESOLVED**"
-DESC_DISPUTED = "🌉 **BRIDGE REPORT DISPUTED**"
+# Queued here, not yet confirmed on chain: the submission result gets its own alert.
+DESC_DISPUTED = "🌉 **BRIDGE REPORT DISPUTE QUEUED**"
 DESC_BAD_NOT_DISPUTED = "🌉 **BRIDGE REPORT BAD: NO DISPUTE SENT, DISPUTE BY HAND IF WARRANTED**"
 DESC_LATE_VERDICT = "🌉 **BRIDGE LATE VERDICT: BAD (dispute window missed)**"
 DESC_LEDGER_UNAVAILABLE = "🚨 **BRIDGE LEDGER UNAVAILABLE, REPORTS NOT BEING VERIFIED**"

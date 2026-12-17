@@ -80,8 +80,8 @@ async def test_successful_execution(mock_create_subprocess):
         payfrom_bond="True",
     )
 
-    # Assert the result is the txhash
-    assert result == "ABC123"
+    # Assert the result is (txhash, None)
+    assert result == ("ABC123", None)
 
     # Assert create_subprocess_exec was called
     mock_create_subprocess.assert_called_once()
@@ -123,7 +123,8 @@ async def test_cli_error(mock_create_subprocess):
         payfrom_bond="True",
     )
 
-    assert result is None
+    # Failures surface the chain/CLI error string for the retry loop and FAILED alert
+    assert result == (None, "Error message")
 
 
 @pytest.mark.asyncio
@@ -152,7 +153,8 @@ async def test_transaction_code_error(mock_create_subprocess):
         payfrom_bond="True",
     )
 
-    assert result is None
+    # The tx raw_log is the error string, not a bare None
+    assert result == (None, "Error in transaction")
 
 
 @pytest.mark.asyncio
@@ -176,7 +178,8 @@ async def test_exception_handling(mock_create_subprocess):
         payfrom_bond="True",
     )
 
-    assert result is None
+    assert result[0] is None
+    assert "Test exception" in result[1]
 
 
 @pytest.mark.asyncio
@@ -290,3 +293,30 @@ async def test_logs_exception(mock_create_subprocess, mock_logger):
     )
 
     mock_logger.error.assert_called_once_with("failed to execute dispute msg: Test exception")
+
+
+@pytest.mark.asyncio
+@mock.patch("layer_values_monitor.dispute.asyncio.create_subprocess_exec")
+async def test_timeout_returns_error_string(mock_create_subprocess):
+    # Mock a hung CLI: communicate raises TimeoutError through wait_for
+    mock_process = mock.AsyncMock()
+    mock_process.communicate = mock.AsyncMock(side_effect=TimeoutError)
+    mock_create_subprocess.return_value = mock_process
+
+    result = await propose_msg(
+        binary_path="layerd",
+        reporter="reporter_address",
+        query_id="query_id",
+        meta_id="meta_id",
+        dispute_category="warning",
+        fee="1000000loya",
+        key_name="key_name",
+        chain_id="chain_id",
+        rpc="http://localhost:26657",
+        kb="test",
+        kdir="/path/to/keyring",
+        payfrom_bond="True",
+    )
+
+    assert result[0] is None
+    assert "timed out" in result[1]

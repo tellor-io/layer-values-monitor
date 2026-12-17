@@ -19,6 +19,18 @@ import websockets
 mock_logger = MagicMock(spec=logging.Logger)
 
 
+@pytest.fixture(autouse=True)
+def _quiet_catchup(monkeypatch):
+    """Keep catch-up out of listener tests unless a test exercises it.
+
+    The listener now runs a clamped replay before the first connection; without this
+    every test would hit the network through get_current_height, and a real height
+    would trigger a real 15-block replay pass.
+    """
+    monkeypatch.setattr("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=None))
+    monkeypatch.setattr("layer_values_monitor.monitor.process_missed_blocks", AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_websocket_connection(mock_websockets_connect, mock_websocket, event_queue):
     uri = "test-server.com"
@@ -486,3 +498,67 @@ async def test_malformed_heartbeat_is_ignored_without_dropping_connection(
         await listener_task
     except asyncio.CancelledError:
         pass
+
+
+@pytest.mark.asyncio
+async def test_startup_catchup_replays_clamped_range_once(
+    mock_websockets_connect, mock_websocket, event_queue
+):
+    """Fresh process: replay the last max_catchup_blocks blocks once, before connecting."""
+    uri = "test-server.com"
+    mock_websocket.recv.side_effect = websockets.ConnectionClosed(None, None)
+    logger = MagicMock(spec=logging.Logger)
+    tracker = HeightTracker(max_catchup_blocks=15)
+    replayed = AsyncMock()
+
+    with (
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=1000)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replayed),
+    ):
+        listener_task = asyncio.create_task(
+            listen_to_websocket_events(uri, ["tm.event='NewBlock'"], event_queue, logger, tracker)
+        )
+        # Let the first connection cycle fall into the retry phase, where the old inline
+        # catch-up used to live; the second pass must find nothing left to replay.
+        for _ in range(150):
+            if any("retry phase" in str(call) for call in logger.info.call_args_list):
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)
+        listener_task.cancel()
+        try:
+            await listener_task
+        except asyncio.CancelledError:
+            pass
+
+    # Cursor 0 -> tip 1000 clamps to the last 15 blocks; replayed exactly once overall
+    replayed.assert_awaited_once()
+    assert replayed.await_args.args[:3] == (uri, 985, 999)
+    assert tracker.last_height == 1000
+
+
+@pytest.mark.asyncio
+async def test_startup_catchup_skipped_when_height_unknown(
+    mock_websockets_connect, mock_websocket, event_queue
+):
+    """Unreachable tip height at startup means no replay, but the connection still proceeds."""
+    uri = "test-server.com"
+    mock_websocket.recv.side_effect = websockets.ConnectionClosed(None, None)
+    replayed = AsyncMock()
+
+    with (
+        patch("layer_values_monitor.monitor.get_current_height", AsyncMock(return_value=None)),
+        patch("layer_values_monitor.monitor.process_missed_blocks", replayed),
+    ):
+        listener_task = asyncio.create_task(
+            listen_to_websocket_events(uri, ["tm.event='NewBlock'"], event_queue, mock_logger, HeightTracker())
+        )
+        await asyncio.sleep(0.3)
+        listener_task.cancel()
+        try:
+            await listener_task
+        except asyncio.CancelledError:
+            pass
+
+    replayed.assert_not_awaited()
+    mock_websockets_connect.assert_called()

@@ -4,11 +4,30 @@ import asyncio
 import json
 import logging
 import subprocess
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
 from layer_values_monitor.custom_types import DisputeCategory, Metrics, Msg
 from layer_values_monitor.logger import console_logger, logger
 from layer_values_monitor.utils import remove_0x_prefix
+
+# A failed dispute submission is re-queued in memory so transient RPC/node errors recover
+# on their own; permanent errors (e.g. an unfunded wallet) end in one accurate FAILED alert
+# carrying the real chain error instead of a generic "check logs" line.
+DISPUTE_MAX_ATTEMPTS = 3
+DISPUTE_RETRY_DELAYS_S = (60.0, 180.0)
+
+
+async def _requeue_dispute(
+    disputes_q: asyncio.Queue,
+    dispute: Msg,
+    delay_s: float,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Put a failed dispute back on the queue after a backoff delay."""
+    await sleep(delay_s)
+    await disputes_q.put(dispute)
 
 
 def get_disputer_address(binary_path: str, key_name: str, kb: str, kdir: str) -> str | None:
@@ -93,11 +112,14 @@ async def propose_msg(
     kb: str,
     kdir: str,
     payfrom_bond: str,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """Execute propose-dispute message using layer's binary as an unordered transaction.
 
     Follows Cosmos SDK 0.53+ unordered transaction pattern:
     https://docs.cosmos.network/v0.53/build/architecture/adr-070-unordered-account
+
+    Returns (txhash, None) on success or (None, error) on failure; the error string is
+    what process_disputes surfaces in the FAILED alert and bounded-retry logging.
     """
     cmd = [
         binary_path,
@@ -146,22 +168,23 @@ async def propose_msg(
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
 
         if proc.returncode != 0:
-            logger.error(f"Error calling dispute transaction in cli: {stderr.decode()}")
-            return None
+            error = stderr.decode().strip()
+            logger.error(f"Error calling dispute transaction in cli: {error}")
+            return None, error
         signed_tx = json.loads(stdout.decode())
         code = signed_tx["code"]
         if code != 0:
             logger.debug(f"failed dispute signed tx: {signed_tx}")
             logger.error(f"failed to execute dispute msg: {signed_tx['raw_log']}")
-            return None
+            return None, signed_tx["raw_log"]
         logger.info(f"dispute msg executed successfully: {signed_tx['txhash']}")
-        return signed_tx["txhash"]
+        return signed_tx["txhash"], None
     except TimeoutError:
         logger.error(f"Dispute transaction timed out after 30 seconds. Command: {' '.join(cmd)}")
-        return None
+        return None, "Dispute transaction timed out after 30 seconds"
     except Exception as e:
         logger.error(f"failed to execute dispute msg: {e.__str__()}")
-        return None
+        return None, e.__str__()
 
 
 def equality_dispute_category(metrics: Metrics) -> DisputeCategory | None:
@@ -345,7 +368,7 @@ async def process_disputes(
                         Query ID: {dispute.query_id} \
                         "
             )
-            result = await propose_msg(
+            txhash, error = await propose_msg(
                 binary_path=binary_path,
                 key_name=key_name,
                 chain_id=chain_id,
@@ -359,8 +382,8 @@ async def process_disputes(
                 fee=dispute.fee,
                 payfrom_bond=str(payfrom_bond),
             )
-            if result:
-                logger.info(f"✅ Dispute transaction successful: {result}")
+            if txhash:
+                logger.info(f"✅ Dispute transaction successful: {txhash}")
                 # Send Discord alert for successful dispute
                 from layer_values_monitor.discord import generic_alert
 
@@ -368,21 +391,35 @@ async def process_disputes(
                 success_msg += f"**Reporter:** {dispute.reporter}\n"
                 success_msg += f"**Category:** {dispute.category}\n"
                 success_msg += f"**Fee:** {dispute.fee}\n"
-                success_msg += f"**Dispute Tx Hash:** {result}"
+                success_msg += f"**Dispute Tx Hash:** {txhash}"
                 logger.info(f"Dispute success alert:\n{success_msg}")
                 generic_alert(success_msg, description="✅ **DISPUTE SUBMITTED SUCCESSFULLY**")
             else:
-                logger.warning(f"⚠️ Dispute transaction failed for query {dispute.query_id}")
-                # Send Discord alert for failed dispute
-                from layer_values_monitor.discord import generic_alert
+                attempts_done = dispute.attempts + 1
+                if attempts_done < DISPUTE_MAX_ATTEMPTS:
+                    delay_s = DISPUTE_RETRY_DELAYS_S[min(dispute.attempts, len(DISPUTE_RETRY_DELAYS_S) - 1)]
+                    logger.warning(
+                        f"⚠️ Dispute transaction failed for query {dispute.query_id[:16]}... "
+                        f"(attempt {attempts_done}/{DISPUTE_MAX_ATTEMPTS}: {error}); re-queuing in {delay_s:.0f}s"
+                    )
+                    retry_msg = replace(dispute, attempts=attempts_done)
+                    asyncio.create_task(_requeue_dispute(disputes_q, retry_msg, delay_s))
+                else:
+                    logger.warning(f"⚠️ Dispute transaction failed for query {dispute.query_id}")
+                    # Send Discord alert for failed dispute
+                    from layer_values_monitor.discord import MAX_ALERT_VALUE_CHARS, generic_alert
 
-                failure_msg = f"**Query ID:** {dispute.query_id}\n"
-                failure_msg += f"**Reporter:** {dispute.reporter}\n"
-                failure_msg += f"**Category:** {dispute.category}\n"
-                failure_msg += f"**Fee:** {dispute.fee}\n"
-                failure_msg += "**Reason:** Transaction failed - check logs for details"
-                logger.warning(f"Dispute failure alert:\n{failure_msg}")
-                generic_alert(failure_msg, description="❌ **DISPUTE SUBMISSION FAILED**")
+                    # The real chain error goes in the alert: the old generic line sent operators
+                    # to node logs, so an unfunded wallet never surfaced visibly on Discord.
+                    reason = (error or "unknown error").splitlines()[0][:MAX_ALERT_VALUE_CHARS]
+                    failure_msg = f"**Query ID:** {dispute.query_id}\n"
+                    failure_msg += f"**Reporter:** {dispute.reporter}\n"
+                    failure_msg += f"**Category:** {dispute.category}\n"
+                    failure_msg += f"**Fee:** {dispute.fee}\n"
+                    failure_msg += f"**Attempts:** {attempts_done}\n"
+                    failure_msg += f"**Reason:** {reason}"
+                    logger.warning(f"Dispute failure alert:\n{failure_msg}")
+                    generic_alert(failure_msg, description="❌ **DISPUTE SUBMISSION FAILED**")
         except Exception as e:
             logger.error(f"❌ Error processing dispute: {e}", exc_info=True)
             # Continue processing other disputes even if one fails

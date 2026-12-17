@@ -51,7 +51,7 @@ These can be set in `.env` or passed as positional CLI arguments.
 
 ### Optional Runtime Settings
 - `MAX_TABLE_ROWS` - Max CSV rows before rotation (default: `100000`)
-- `MAX_CATCHUP_BLOCKS` - Max blocks to process on reconnect (default: `15`)
+- `MAX_CATCHUP_BLOCKS` - Max blocks replayed by startup and reconnect catch-up (default: `15`)
 - `PAYFROM_BOND` - Pay from bond vs balance (default: `false`)
 - `LVM_ENABLE_FILE_LOGS` - Also write local `.log` files in the project folder when set to `true`, `1`, or `yes` (default: disabled)
 

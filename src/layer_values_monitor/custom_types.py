@@ -34,6 +34,7 @@ class Msg:
     meta_id: str
     category: DisputeCategory
     fee: str
+    attempts: int = 0  # submissions already sent; bounds process_disputes' in-memory retry
 
 
 @dataclass

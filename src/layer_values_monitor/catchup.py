@@ -57,7 +57,7 @@ async def get_current_height(uri: str, session: aiohttp.ClientSession | None = N
 
     async def _query(sess: aiohttp.ClientSession) -> int | None:
         try:
-            async with sess.post(rpc_url, json=payload) as response:
+            async with sess.post(rpc_url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as response:
                 if response.status == 200:
                     data = await response.json()
                     return int(data["result"]["sync_info"]["latest_block_height"])

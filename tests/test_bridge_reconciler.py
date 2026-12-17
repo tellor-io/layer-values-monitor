@@ -112,7 +112,7 @@ class TestRecheckLogic:
         assert msg.category == "warning"
         assert msg.meta_id == "42"
         assert msg.query_id == "0xq"
-        assert "DISPUTED" in alert.call_args.args[0]
+        assert "DISPUTE QUEUED" in alert.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_verdict_bad_past_window_alerts_late_without_dispute(self, ledger):
